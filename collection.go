@@ -250,6 +250,10 @@ func runCollection(cfg *Config, log *logger, started time.Time, opts options) (*
 		log.info("send skipped: collection mode is generate-only (pass -send to email)")
 	}
 
+	if err := recordRunManifest(cfg, base, result.Mode, since, until, parts); err != nil {
+		return result, fmt.Errorf("writing run manifest: %w", err)
+	}
+
 	log.info("summary: feed=%q limit=%d entries=%d parts=%d bytes=%d mode=%s duration=%s",
 		feed.Title, limit, len(prepared), len(parts), totalBytes, result.Mode, result.Duration)
 	return result, nil

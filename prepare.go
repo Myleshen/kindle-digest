@@ -51,6 +51,8 @@ type preparedImage struct {
 }
 
 type preparedEntry struct {
+	// ID is the Miniflux entry id, or a negative synthetic id for an email.
+	ID        int64
 	Title     string
 	FeedTitle string
 	Author    string
@@ -171,6 +173,7 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 
 	feedTitle := displayFeedTitle(feed)
 	e := &preparedEntry{
+		ID:        entry.ID,
 		Title:     entry.Title,
 		FeedTitle: feedTitle,
 		Author:    entry.Author,

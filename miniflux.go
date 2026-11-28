@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,8 @@ const (
 	minifluxTimeout  = 30 * time.Second
 	minifluxPageSize = 100
 	maxResponseBytes = 64 << 20
+	// Miniflux accepts at most 100 entry ids per status update.
+	markReadChunkSize = 100
 )
 
 type apiFeed struct {
@@ -124,6 +127,43 @@ func (c *minifluxClient) fetchFeedEntriesWindow(ctx context.Context, feedID int6
 		all = all[:limit]
 	}
 	return all, nil
+}
+
+// markRead sets the given entries to "read", in batches of 100. It is
+// idempotent and never touches entries the caller did not list.
+func (c *minifluxClient) markRead(ctx context.Context, ids []int64) error {
+	for start := 0; start < len(ids); start += markReadChunkSize {
+		end := min(start+markReadChunkSize, len(ids))
+		payload, err := json.Marshal(map[string]any{
+			"entry_ids": ids[start:end],
+			"status":    "read",
+		})
+		if err != nil {
+			return fmt.Errorf("encoding mark-read request: %w", err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.baseURL+"/v1/entries", bytes.NewReader(payload))
+		if err != nil {
+			return fmt.Errorf("building mark-read request: %w", err)
+		}
+		req.Header.Set("X-Auth-Token", c.token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+
+		resp, err := c.hc.Do(req)
+		if err != nil {
+			return fmt.Errorf("marking entries read: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return fmt.Errorf("marking entries read: reading response: %w", readErr)
+		}
+		if resp.StatusCode < 200 || resp.StatusCode > 299 {
+			return fmt.Errorf("marking entries read: PUT /v1/entries returned %d: %s",
+				resp.StatusCode, snippet(body))
+		}
+	}
+	return nil
 }
 
 func (c *minifluxClient) fetchFeeds(ctx context.Context) (map[int64]apiFeed, error) {
