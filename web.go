@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -90,14 +91,17 @@ type formState struct {
 }
 
 type pageData struct {
-	Title   string
-	Feeds   []apiFeed
-	Form    formState
-	Record  *runRecord
-	Runs    []*runRecord
-	Error   string
-	Running bool
-	Refresh bool
+	Title    string
+	Feeds    []apiFeed
+	Form     formState
+	Record   *runRecord
+	Runs     []*runRecord
+	Digests  []digestInfo
+	Flash    string
+	FlashErr bool
+	Error    string
+	Running  bool
+	Refresh  bool
 }
 
 // webApp serves the dashboard and owns the single background run.
@@ -158,6 +162,7 @@ func newWebApp(cfg *Config, log *logger) *webApp {
 	a.mux.HandleFunc("POST /login", a.loginSubmit)
 	a.mux.HandleFunc("GET /{$}", a.authorize(a.home))
 	a.mux.HandleFunc("POST /run", a.authorize(a.startRun))
+	a.mux.HandleFunc("POST /mark-read", a.authorize(a.markRead))
 	a.mux.HandleFunc("GET /api/status", a.authorize(a.apiStatus))
 	return a
 }
@@ -233,6 +238,8 @@ func (a *webApp) home(w http.ResponseWriter, r *http.Request) {
 		data.Error = "Could not load feeds: " + err.Error()
 	}
 	data.Feeds = feeds
+	data.Flash = r.URL.Query().Get("flash")
+	data.FlashErr = r.URL.Query().Get("flash_err") != ""
 	a.render(w, http.StatusOK, "home", data)
 }
 
@@ -240,7 +247,6 @@ func (a *webApp) home(w http.ResponseWriter, r *http.Request) {
 // are copied so rendering never reads fields the job goroutine is updating.
 func (a *webApp) pageData() pageData {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 
 	data := pageData{
 		Title:   "Kindle Digest",
@@ -256,6 +262,9 @@ func (a *webApp) pageData() pageData {
 	} else if len(data.Runs) > 0 {
 		data.Record = data.Runs[0]
 	}
+
+	a.mu.Unlock()
+	data.Digests = recentDigests(a.cfg.OutputDir, maxRecentDigests)
 	return data
 }
 
@@ -397,6 +406,78 @@ func (a *webApp) finish(rec *runRecord, res *runResult, err error) {
 	if len(a.runs) > maxWebRuns {
 		a.runs = a.runs[:maxWebRuns]
 	}
+}
+
+// markRead marks the Miniflux entries of one manifest part, or the whole
+// digest, as read. It never runs under the digest flock: it is a quick API
+// call, independent of any in-flight run.
+func (a *webApp) markRead(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.FormValue("manifest"))
+	m, err := loadRunManifest(a.cfg.OutputDir, id)
+	if err != nil {
+		a.redirectFlash(w, r, err.Error(), true)
+		return
+	}
+	ids, err := manifestPartIDs(m, strings.TrimSpace(r.FormValue("part")))
+	if err != nil {
+		a.redirectFlash(w, r, err.Error(), true)
+		return
+	}
+	if len(ids) == 0 {
+		a.redirectFlash(w, r, "No Miniflux entries in that selection; email items have no read state.", true)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	if err := newMinifluxClient(a.cfg.MinifluxURL, a.cfg.MinifluxAPIKey).markRead(ctx, ids); err != nil {
+		a.log.error("mark read (%s): %v", id, err)
+		a.redirectFlash(w, r, err.Error(), true)
+		return
+	}
+	a.log.info("marked %d entries as read from manifest %s", len(ids), id)
+	noun := "entries"
+	if len(ids) == 1 {
+		noun = "entry"
+	}
+	a.redirectFlash(w, r, fmt.Sprintf("Marked %d %s as read.", len(ids), noun), false)
+}
+
+// manifestPartIDs picks one part by index, or every part when part is empty,
+// and returns the unique Miniflux ids listed in the manifest.
+func manifestPartIDs(m *runManifest, part string) ([]int64, error) {
+	var indexes []int
+	if part == "" {
+		for i := range m.Parts {
+			indexes = append(indexes, i)
+		}
+	} else {
+		n, err := strconv.Atoi(part)
+		if err != nil || n < 0 || n >= len(m.Parts) {
+			return nil, fmt.Errorf("unknown digest part")
+		}
+		indexes = []int{n}
+	}
+	var ids []int64
+	seen := make(map[int64]bool)
+	for _, i := range indexes {
+		for _, id := range m.Parts[i].Entries {
+			if !seen[id] {
+				seen[id] = true
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids, nil
+}
+
+// redirectFlash sends the user back to the dashboard with a one-line message.
+func (a *webApp) redirectFlash(w http.ResponseWriter, r *http.Request, msg string, isErr bool) {
+	q := url.Values{"flash": {msg}}
+	if isErr {
+		q.Set("flash_err", "1")
+	}
+	http.Redirect(w, r, "/?"+q.Encode(), http.StatusSeeOther)
 }
 
 func (a *webApp) apiStatus(w http.ResponseWriter, r *http.Request) {

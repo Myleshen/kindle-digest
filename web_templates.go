@@ -54,6 +54,14 @@ dd{margin:2px 0 0;font-size:1.1rem}
 .plain{margin:0;padding:0;list-style:none}
 .runs li{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;padding:10px 0;border-bottom:1px solid var(--border)}
 .runs li:last-child{border-bottom:0}
+.digests li{padding:12px 0;border-bottom:1px solid var(--border)}
+.digests li:last-child{border-bottom:0}
+.digest-head{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;justify-content:space-between;margin-bottom:8px}
+.digest-parts{margin:8px 0;display:grid;gap:8px}
+.digest-parts li{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;border:0;padding:0}
+.btn.small{min-height:36px;padding:6px 12px;font-size:.85rem}
+.flash{border:1px solid var(--ok);border-left-width:4px;border-radius:8px;padding:12px;margin:0 0 16px;background:#0e1a14}
+.flash.err{border-color:var(--err);background:#1a1214}
 .login{max-width:26rem;margin:15vh auto 0}
 @media(forced-colors:active){.card,.btn,input,select{border:1px solid ButtonText}.pill{border:1px solid currentColor}}
 </style>
@@ -79,6 +87,7 @@ dd{margin:2px 0 0;font-size:1.1rem}
 {{define "home"}}{{template "head" .}}
 {{template "header" .}}
 <main>
+{{if .Flash}}<p class="flash{{if .FlashErr}} err{{end}}" role="{{if .FlashErr}}alert{{else}}status{{end}}">{{.Flash}}</p>{{end}}
 <div class="grid">
 <section class="card">
 <h2>Quick action</h2>
@@ -119,6 +128,38 @@ dd{margin:2px 0 0;font-size:1.1rem}
 <section class="card" id="status" aria-live="polite">{{template "statusInner" .}}</section>
 
 <section class="card" id="runs" style="margin-top:24px">{{template "runsInner" .}}</section>
+
+<section class="card" id="digests" style="margin-top:24px">
+<h2>Recent digests</h2>
+{{if .Digests}}
+<p class="muted">After reading a digest, mark its Miniflux entries as read. Email newsletter items have no Miniflux read state and are not affected.</p>
+<ul class="plain digests">
+{{range .Digests}}{{$digest := .}}<li>
+<div class="digest-head">
+<strong>{{.Title}}</strong>
+<span class="muted mono">{{time .CreatedAt}} · {{len .Parts}} parts · {{.Total}} entries</span>
+</div>
+{{if .Total}}<form method="post" action="/mark-read">
+<input type="hidden" name="manifest" value="{{.ID}}">
+<button class="btn small" type="submit">Mark whole digest read</button>
+</form>{{end}}
+<ul class="plain digest-parts">
+{{range .Parts}}<li>
+<span class="mono">{{.File}}</span>
+<span class="muted mono">{{.Entries}} entries{{if .EmailCount}} · {{.EmailCount}} email{{if ne .EmailCount 1}}s{{end}}{{end}}</span>
+{{if .Entries}}<form method="post" action="/mark-read">
+<input type="hidden" name="manifest" value="{{$digest.ID}}">
+<input type="hidden" name="part" value="{{.Index}}">
+<button class="btn small" type="submit">Mark read</button>
+</form>{{else}}<span class="muted">No Miniflux entries</span>{{end}}
+</li>{{end}}
+</ul>
+</li>{{end}}
+</ul>
+{{else}}
+<p class="muted">No digests yet — send today's digest or start a custom run.</p>
+{{end}}
+</section>
 </main>
 </div>
 <script>

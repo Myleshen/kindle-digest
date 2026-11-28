@@ -98,6 +98,12 @@ func run(configPath string, opts options) error {
 	}
 	defer log.close()
 
+	if n, err := pruneManifests(cfg.OutputDir, time.Now()); err != nil {
+		log.error("pruning run manifests: %v", err)
+	} else if n > 0 {
+		log.info("pruned %d run manifest(s) older than %s", n, manifestRetention)
+	}
+
 	switch {
 	case opts.listFeeds:
 		return runListFeeds(cfg, os.Stdout)
@@ -300,6 +306,10 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 		log.info("send skipped: kindle_email is empty (generate-only mode)")
 	} else {
 		log.info("send skipped: SMTP settings are incomplete (generate-only mode)")
+	}
+
+	if err := recordRunManifest(cfg, base, result.Mode, since, until, parts); err != nil {
+		return result, fmt.Errorf("writing run manifest: %w", err)
 	}
 
 	log.info("summary: entries=%d parts=%d bytes=%d mode=%s duration=%s",

@@ -14,6 +14,7 @@ A single-binary Go CLI that turns a [Miniflux](https://miniflux.app) newsreader'
 - Emails each part to your `@kindle.com` address, one message per part, or runs generate-only when mail settings are absent.
 - Optionally folds newsletter emails into the same digest, read read-only over IMAP: one entry per email, grouped under the source's name, with images stripped.
 - Serves an optional single-page web UI (`-serve`) to trigger today's digest or a custom feed/window run and watch its status.
+- Writes a JSON run manifest per digest, so the web UI can mark exactly the exported Miniflux entries as read with one click.
 - Logs to a file and exits non-zero on failure.
 
 ## Requirements
@@ -162,6 +163,28 @@ Two actions: **Send today's digest now** (the same daily run as cron, following 
 
 The UI deliberately has no EPUB download or file browser — it triggers runs and reports status, and files stay on disk under `output_dir`. It has no TLS or user management of its own, so put it behind your reverse proxy or VPN and treat `web_token` like a password.
 
+### Run manifests and marking read
+
+Every successful run that writes parts — daily, windowed or collection, send or generate-only, CLI or web — records what it exported in `output_dir/runs/<timestamp>.json`:
+
+```json
+{
+  "created_at": "2026-11-28T06:45:12+05:30",
+  "title": "Daily Digest - 28 Nov 2026",
+  "mode": "send",
+  "since": "2026-11-27T06:45:12+05:30",
+  "until": "2026-11-28T06:45:12+05:30",
+  "parts": [
+    {"file": "Daily Digest - 28 Nov 2026, Part 1.epub",
+     "entries": [1234, 1235], "feeds": ["Example Feed"], "email_count": 0}
+  ]
+}
+```
+
+The **Recent digests** card on the dashboard lists the newest 10 manifests with a **Mark whole digest read** button and a **Mark read** button per part. Marking sends the manifest's entry ids to Miniflux's `PUT /v1/entries` in batches of 100; nothing outside the manifest is touched, already-read entries are harmless, and a non-2xx response is shown instead of a success message. It is one-way: the UI has no undo, so use Miniflux to restore entries if needed. A run that fails before writing parts, or whose send fails, leaves no manifest. Manifests older than 30 days are pruned at startup.
+
+Email newsletter items come from IMAP, not Miniflux, so they have no Miniflux read state and are never marked — each part reports its email count separately.
+
 ### ntfy notifications
 
 Set `ntfy_url` (for example `https://ntfy.example.org`), `ntfy_topic` and a token with publish permission on that topic as `ntfy_token` to get a push when a run finishes. `ntfy_click` is optional: it is the URL opened when the notification is tapped. All four fields are optional, but the first three must be set together — a partial block is a fatal config error.
@@ -253,6 +276,7 @@ The generated CSS is tuned for e-ink readers and for the Kindle's own accessibil
 5. **Build** — groups the digest by feed or email source with a separator, Contents and Index page per part (collection mode gets the Index only), and writes each EPUB3.
 6. **Pack** — greedily fills parts by estimated size, pulls each cut back to the last feed boundary if the shortened part is still at least half of `max_part_bytes`, then verifies the real file size against the 50 MB hard cap, splitting or shrinking only when it overflows.
 7. **Send** — emails each part to the Kindle address over authenticated TLS SMTP, then exits non-zero if anything failed.
+8. **Record** — writes the run manifest under `output_dir/runs` with each part's file, Miniflux entry ids, feed titles and email count.
 
 ## License
 
