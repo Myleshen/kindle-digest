@@ -59,6 +59,7 @@ dd{margin:2px 0 0;font-size:1.1rem}
 .digest-head{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:baseline;justify-content:space-between;margin-bottom:8px}
 .digest-parts{margin:8px 0;display:grid;gap:8px}
 .digest-parts li{display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center;border:0;padding:0}
+.marked{color:var(--ok);font-weight:650;margin:8px 0}
 .btn.small{min-height:36px;padding:6px 12px;font-size:.85rem}
 .flash{border:1px solid var(--ok);border-left-width:4px;border-radius:8px;padding:12px;margin:0 0 16px;background:#0e1a14}
 .flash.err{border-color:var(--err);background:#1a1214}
@@ -125,6 +126,18 @@ dd{margin:2px 0 0;font-size:1.1rem}
 </section>
 </div>
 
+{{if .Backlog}}<section class="card" id="backlog" style="margin-top:24px">
+<h2>Older unread</h2>
+{{if .Backlog.Error}}<p class="banner" role="alert">{{.Backlog.Error}}</p>{{else}}
+<p class="meta">{{.Backlog.Count}} unread entries were published before {{time .Backlog.Cutoff}}, outside every digest.</p>
+{{if .Backlog.Count}}<form method="post" action="/mark-backlog">
+<input type="hidden" name="cutoff" value="{{rfc3339 .Backlog.Cutoff}}">
+<button class="btn small" type="submit">Mark {{.Backlog.Count}} older entries as read</button>
+</form>{{else}}<p class="muted">Nothing older is unread.</p>{{end}}
+{{end}}
+</section>
+{{end}}
+
 <section class="card" id="status" aria-live="polite">{{template "statusInner" .}}</section>
 
 <section class="card" id="runs" style="margin-top:24px">{{template "runsInner" .}}</section>
@@ -139,6 +152,7 @@ dd{margin:2px 0 0;font-size:1.1rem}
 <strong>{{.Title}}</strong>
 <span class="muted mono">{{time .CreatedAt}} · {{len .Parts}} parts · {{.Total}} entries</span>
 </div>
+{{if .Marked}}<p class="marked mono" role="status">✓ {{.Marked.Entries}} of {{.Total}} marked read · {{time .Marked.At}}</p>{{end}}
 {{if .Total}}<form method="post" action="/mark-read">
 <input type="hidden" name="manifest" value="{{.ID}}">
 <button class="btn small" type="submit">Mark whole digest read</button>
@@ -147,6 +161,7 @@ dd{margin:2px 0 0;font-size:1.1rem}
 {{range .Parts}}<li>
 <span class="mono">{{.File}}</span>
 <span class="muted mono">{{.Entries}} entries{{if .EmailCount}} · {{.EmailCount}} email{{if ne .EmailCount 1}}s{{end}}{{end}}</span>
+{{if .Marked}}<span class="marked mono">✓ {{.Marked}}</span>{{end}}
 {{if .Entries}}<form method="post" action="/mark-read">
 <input type="hidden" name="manifest" value="{{$digest.ID}}">
 <input type="hidden" name="part" value="{{.Index}}">
