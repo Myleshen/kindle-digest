@@ -220,6 +220,16 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 	}
 	entries = filtered
 
+	if !windowed {
+		merged, baseline, added, sweepErr := mergeLateArrivals(ctx, client, cfg.OutputDir, since, entries)
+		entries = merged
+		if sweepErr != nil {
+			log.error("late arrivals: %v", sweepErr)
+		} else if added > 0 {
+			log.info("late arrivals: %d added (baseline=%d, grace=%dh)", added, baseline, int64(lateGrace/time.Hour))
+		}
+	}
+
 	var emailFailures, emailCount int
 	if len(cfg.EmailSources) > 0 {
 		emails, failures := collectEmails(func() (mailboxConn, error) {

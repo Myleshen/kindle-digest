@@ -468,11 +468,11 @@ func (a *webApp) markRead(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msg := fmt.Sprintf("Marked %d %s as read.", len(ids), noun)
-	if err := writeMarkedState(a.cfg.OutputDir, id, markedState{
-		MarkedAt: a.now().In(digestLocation),
-		Entries:  len(ids),
-		Parts:    markedPartCounts(m, part),
-	}); err != nil {
+	prev, err := loadMarkedState(a.cfg.OutputDir, id)
+	if err != nil {
+		a.log.error("reading marked state (%s): %v", id, err)
+	}
+	if err := writeMarkedState(a.cfg.OutputDir, id, mergeMarkedState(prev, m, part, a.now().In(digestLocation))); err != nil {
 		a.log.error("recording mark read (%s): %v", id, err)
 		msg += " The dashboard could not record it: " + err.Error()
 		a.redirectFlash(w, r, msg, true)
@@ -481,20 +481,28 @@ func (a *webApp) markRead(w http.ResponseWriter, r *http.Request) {
 	a.redirectFlash(w, r, msg, false)
 }
 
-// markedPartCounts counts the manifest entries marked per part index for one
-// selection, keyed by the decimal index used in the sidecar.
-func markedPartCounts(m *runManifest, part string) map[string]int {
-	counts := make(map[string]int)
+// mergeMarkedState folds one mark-read into the previous sidecar so the parts
+// map records every part marked so far, not just the last call. The cumulative
+// entries total is the sum of those part counts.
+func mergeMarkedState(prev *markedState, m *runManifest, part string, now time.Time) markedState {
+	counts := make(map[string]int, len(m.Parts))
+	if prev != nil {
+		for k, v := range prev.Parts {
+			counts[k] = v
+		}
+	}
 	if part == "" {
 		for i, p := range m.Parts {
 			counts[strconv.Itoa(i)] = len(p.Entries)
 		}
-		return counts
-	}
-	if n, err := strconv.Atoi(part); err == nil && n >= 0 && n < len(m.Parts) {
+	} else if n, err := strconv.Atoi(part); err == nil && n >= 0 && n < len(m.Parts) {
 		counts[strconv.Itoa(n)] = len(m.Parts[n].Entries)
 	}
-	return counts
+	total := 0
+	for _, v := range counts {
+		total += v
+	}
+	return markedState{MarkedAt: now, Entries: total, Parts: counts}
 }
 
 // manifestPartIDs picks one part by index, or every part when part is empty,

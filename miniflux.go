@@ -89,6 +89,34 @@ func (c *minifluxClient) fetchEntriesWindow(ctx context.Context, after, before t
 	return all, nil
 }
 
+// fetchEntriesAfterID pages through entries by insertion id. Miniflux assigns
+// ids monotonically and sorts this filter ascending, so it is a clean arrival
+// clock: an entry crawled late shows up here whatever its published date.
+func (c *minifluxClient) fetchEntriesAfterID(ctx context.Context, afterID int64) ([]apiEntry, error) {
+	var all []apiEntry
+	for {
+		q := url.Values{
+			"after_entry_id": {strconv.FormatInt(afterID, 10)},
+			"limit":          {strconv.Itoa(minifluxPageSize)},
+		}
+		var page entriesPage
+		if err := c.getJSON(ctx, "/v1/entries", q, &page); err != nil {
+			return nil, fmt.Errorf("fetching entries after id %d: %w", afterID, err)
+		}
+		all = append(all, page.Entries...)
+		if len(page.Entries) < minifluxPageSize {
+			break
+		}
+		last := page.Entries[len(page.Entries)-1].ID
+		if last <= afterID {
+			// A non-ascending page would otherwise page forever.
+			break
+		}
+		afterID = last
+	}
+	return all, nil
+}
+
 // fetchFeedEntries returns the newest limit entries of one feed, newest first,
 // paging through the feed's entries in 100-entry batches.
 func (c *minifluxClient) fetchFeedEntries(ctx context.Context, feedID int64, limit int) ([]apiEntry, error) {

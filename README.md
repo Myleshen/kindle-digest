@@ -105,6 +105,10 @@ Schedule it with cron:
 
 ## Usage
 
+### Daily digest and late arrivals
+
+By default the tool exports the last 24 hours of entries and emails the digest. Miniflux can crawl an article after that run has finished even though it was published earlier, which would otherwise leave it in neither day's window. The daily run therefore also asks Miniflux for entries inserted since the highest id any run manifest recorded (`GET /v1/entries?after_entry_id=...`), keeping those published no more than 24 hours before the window start (`lateGrace`). An arrival merges into its feed's section like any other entry; ids already exported or already in the window are skipped, so each article appears once. A fresh `output_dir` has no anchor yet, so the first run only writes the manifest the next one sweeps from. Windowed (`-since`/`-until`) and collection (`-feed`) runs never sweep — they return exactly the requested range and a same-window re-run still includes every entry in it. Every run manifest records `max_entry_id`, the highest Miniflux id it wrote, as the anchor for the next sweep; older manifests without it fall back to their listed entry ids. `mode: "backfill"` manifests carry no anchor and are excluded from both the anchor and the dedupe — they are reconstructed from a published window after the fact and can claim entries their EPUB never contained — while still showing up in the dashboard and remaining markable.
+
 ### One feed (collection mode)
 
 `-feed` exports a single feed instead of the daily digest. It accepts a numeric feed id, an exact title (case-insensitive) or a unique title substring; `-limit` defaults to 50 and is clamped to 1–500. Use `-list-feeds` to see the ids and titles Miniflux reports, one `<id>\t<title>` per line:
@@ -174,6 +178,7 @@ Every successful run that writes parts — daily, windowed or collection, send o
   "mode": "send",
   "since": "2026-11-27T06:45:12+05:30",
   "until": "2026-11-28T06:45:12+05:30",
+  "max_entry_id": 1235,
   "parts": [
     {"file": "Daily Digest - 28 Nov 2026, Part 1.epub",
      "entries": [1234, 1235], "feeds": ["Example Feed"], "email_count": 0}
@@ -183,7 +188,7 @@ Every successful run that writes parts — daily, windowed or collection, send o
 
 The **Recent digests** card on the dashboard lists the newest 10 manifests with a **Mark whole digest read** button and a **Mark read** button per part. Marking sends the manifest's entry ids to Miniflux's `PUT /v1/entries` in batches of 100; nothing outside the manifest is touched, already-read entries are harmless, and a non-2xx response is shown instead of a success message. It is one-way: the UI has no undo, so use Miniflux to restore entries if needed. A run that fails before writing parts, or whose send fails, leaves no manifest. Manifests older than 30 days are pruned at startup.
 
-A successful mark also writes a sidecar next to the manifest, `output_dir/runs/<timestamp>.marked.json`, recording when it happened and how many entries per part were marked. Each mark replaces the sidecar, so its counts reflect the last mark call only: mark one part and the digest badge reads `✓ 14 of 54`, mark the whole digest and it reads `✓ 54 of 54`. Marking the whole digest is the canonical total. The dashboard shows the badge on that digest and `✓ 14` on each marked part; the buttons stay, so marking again is harmless. A manifest without a sidecar counts as unmarked, and pruning removes the sidecar together with its manifest.
+A successful mark also writes a sidecar next to the manifest, `output_dir/runs/<timestamp>.marked.json`, recording when it happened and how many entries per part have been marked. The sidecar accumulates: marking one part records that part and leaves the others as they were, and marking the whole digest fills in every part, so the digest badge reads the running total of part counts (`✓ 14 of 54`, then `✓ 54 of 54`). A part whose recorded count equals its Miniflux entry count renders a disabled **✓ Marked** button, and the **Mark whole digest read** button is disabled once every part is full. A manifest without a sidecar counts as unmarked, sidecars written before part counts were recorded treat every part as unmarked, and pruning removes the sidecar together with its manifest.
 
 Digests written before manifests existed can be added retrospectively with `-backfill-manifests`:
 
