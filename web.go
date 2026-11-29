@@ -90,6 +90,13 @@ type formState struct {
 	Errors map[string]string
 }
 
+// backlogInfo is the dashboard's older-unread catch-up card.
+type backlogInfo struct {
+	Count  int
+	Cutoff time.Time
+	Error  string
+}
+
 type pageData struct {
 	Title    string
 	Feeds    []apiFeed
@@ -97,6 +104,7 @@ type pageData struct {
 	Record   *runRecord
 	Runs     []*runRecord
 	Digests  []digestInfo
+	Backlog  *backlogInfo
 	Flash    string
 	FlashErr bool
 	Error    string
@@ -116,6 +124,8 @@ type webApp struct {
 
 	runFn   func(options) (*runResult, error)
 	feedsFn func(context.Context) ([]apiFeed, error)
+	// backlogFn counts unread Miniflux entries published before a cutoff.
+	backlogFn func(context.Context, time.Time) (int, error)
 
 	mu      sync.Mutex
 	running *runRecord
@@ -150,8 +160,13 @@ func newWebApp(cfg *Config, log *logger) *webApp {
 		return feedsSortedByTitle(feeds), nil
 	}
 
+	a.backlogFn = func(ctx context.Context, cutoff time.Time) (int, error) {
+		return newMinifluxClient(cfg.MinifluxURL, cfg.MinifluxAPIKey).countUnreadBefore(ctx, cutoff)
+	}
+
 	funcs := template.FuncMap{
 		"time":     func(t time.Time) string { return t.In(digestLocation).Format("2 Jan 15:04") },
+		"rfc3339":  func(t time.Time) string { return t.Format(time.RFC3339) },
 		"bytes":    fmtBytes,
 		"duration": func(ms int64) string { return (time.Duration(ms) * time.Millisecond).Round(time.Millisecond).String() },
 		"itoa":     func(n int64) string { return strconv.FormatInt(n, 10) },
@@ -163,6 +178,7 @@ func newWebApp(cfg *Config, log *logger) *webApp {
 	a.mux.HandleFunc("GET /{$}", a.authorize(a.home))
 	a.mux.HandleFunc("POST /run", a.authorize(a.startRun))
 	a.mux.HandleFunc("POST /mark-read", a.authorize(a.markRead))
+	a.mux.HandleFunc("POST /mark-backlog", a.authorize(a.markBacklog))
 	a.mux.HandleFunc("GET /api/status", a.authorize(a.apiStatus))
 	return a
 }
@@ -240,6 +256,15 @@ func (a *webApp) home(w http.ResponseWriter, r *http.Request) {
 	data.Feeds = feeds
 	data.Flash = r.URL.Query().Get("flash")
 	data.FlashErr = r.URL.Query().Get("flash_err") != ""
+	if len(data.Digests) > 0 && !data.Digests[0].Since.IsZero() {
+		b := &backlogInfo{Cutoff: data.Digests[0].Since}
+		if n, err := a.backlogFn(ctx, b.Cutoff); err != nil {
+			b.Error = "Could not count older unread entries: " + err.Error()
+		} else {
+			b.Count = n
+		}
+		data.Backlog = b
+	}
 	a.render(w, http.StatusOK, "home", data)
 }
 
@@ -418,7 +443,8 @@ func (a *webApp) markRead(w http.ResponseWriter, r *http.Request) {
 		a.redirectFlash(w, r, err.Error(), true)
 		return
 	}
-	ids, err := manifestPartIDs(m, strings.TrimSpace(r.FormValue("part")))
+	part := strings.TrimSpace(r.FormValue("part"))
+	ids, err := manifestPartIDs(m, part)
 	if err != nil {
 		a.redirectFlash(w, r, err.Error(), true)
 		return
@@ -440,7 +466,35 @@ func (a *webApp) markRead(w http.ResponseWriter, r *http.Request) {
 	if len(ids) == 1 {
 		noun = "entry"
 	}
-	a.redirectFlash(w, r, fmt.Sprintf("Marked %d %s as read.", len(ids), noun), false)
+
+	msg := fmt.Sprintf("Marked %d %s as read.", len(ids), noun)
+	if err := writeMarkedState(a.cfg.OutputDir, id, markedState{
+		MarkedAt: a.now().In(digestLocation),
+		Entries:  len(ids),
+		Parts:    markedPartCounts(m, part),
+	}); err != nil {
+		a.log.error("recording mark read (%s): %v", id, err)
+		msg += " The dashboard could not record it: " + err.Error()
+		a.redirectFlash(w, r, msg, true)
+		return
+	}
+	a.redirectFlash(w, r, msg, false)
+}
+
+// markedPartCounts counts the manifest entries marked per part index for one
+// selection, keyed by the decimal index used in the sidecar.
+func markedPartCounts(m *runManifest, part string) map[string]int {
+	counts := make(map[string]int)
+	if part == "" {
+		for i, p := range m.Parts {
+			counts[strconv.Itoa(i)] = len(p.Entries)
+		}
+		return counts
+	}
+	if n, err := strconv.Atoi(part); err == nil && n >= 0 && n < len(m.Parts) {
+		counts[strconv.Itoa(n)] = len(m.Parts[n].Entries)
+	}
+	return counts
 }
 
 // manifestPartIDs picks one part by index, or every part when part is empty,
@@ -469,6 +523,36 @@ func manifestPartIDs(m *runManifest, part string) ([]int64, error) {
 		}
 	}
 	return ids, nil
+}
+
+// markBacklog marks every unread entry published before the cutoff as read.
+// It is triggered only by the dashboard button, never automatically.
+func (a *webApp) markBacklog(w http.ResponseWriter, r *http.Request) {
+	cutoffText := strings.TrimSpace(r.FormValue("cutoff"))
+	cutoff, err := time.Parse(time.RFC3339, cutoffText)
+	if err != nil {
+		a.redirectFlash(w, r, "Invalid backlog cutoff.", true)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+	client := newMinifluxClient(a.cfg.MinifluxURL, a.cfg.MinifluxAPIKey)
+	ids, err := client.unreadIDsBefore(ctx, cutoff)
+	if err != nil {
+		a.log.error("listing older unread entries: %v", err)
+		a.redirectFlash(w, r, err.Error(), true)
+		return
+	}
+	if len(ids) > 0 {
+		if err := client.markRead(ctx, ids); err != nil {
+			a.log.error("marking older entries read: %v", err)
+			a.redirectFlash(w, r, err.Error(), true)
+			return
+		}
+	}
+	a.log.info("marked %d older entries as read (published before %s)", len(ids), cutoff.Format(time.RFC3339))
+	a.redirectFlash(w, r, fmt.Sprintf("Marked %d older entries as read.", len(ids)), false)
 }
 
 // redirectFlash sends the user back to the dashboard with a one-line message.

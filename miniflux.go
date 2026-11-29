@@ -166,6 +166,47 @@ func (c *minifluxClient) markRead(ctx context.Context, ids []int64) error {
 	return nil
 }
 
+// countUnreadBefore asks Miniflux how many unread entries were published
+// before the cutoff, using the total of a one-entry page.
+func (c *minifluxClient) countUnreadBefore(ctx context.Context, before time.Time) (int, error) {
+	q := url.Values{
+		"status":           {"unread"},
+		"published_before": {strconv.FormatInt(before.Unix(), 10)},
+		"limit":            {"1"},
+	}
+	var page entriesPage
+	if err := c.getJSON(ctx, "/v1/entries", q, &page); err != nil {
+		return 0, fmt.Errorf("counting unread entries: %w", err)
+	}
+	return page.Total, nil
+}
+
+// unreadIDsBefore lists the ids of every unread entry published before the
+// cutoff, paging through Miniflux until the total is covered.
+func (c *minifluxClient) unreadIDsBefore(ctx context.Context, before time.Time) ([]int64, error) {
+	var ids []int64
+	for offset := 0; ; {
+		q := url.Values{
+			"status":           {"unread"},
+			"published_before": {strconv.FormatInt(before.Unix(), 10)},
+			"limit":            {strconv.Itoa(minifluxPageSize)},
+			"offset":           {strconv.Itoa(offset)},
+		}
+		var page entriesPage
+		if err := c.getJSON(ctx, "/v1/entries", q, &page); err != nil {
+			return nil, fmt.Errorf("listing unread entries at offset %d: %w", offset, err)
+		}
+		for _, e := range page.Entries {
+			ids = append(ids, e.ID)
+		}
+		offset += len(page.Entries)
+		if len(page.Entries) == 0 || offset >= page.Total {
+			break
+		}
+	}
+	return ids, nil
+}
+
 func (c *minifluxClient) fetchFeeds(ctx context.Context) (map[int64]apiFeed, error) {
 	var feeds []apiFeed
 	if err := c.getJSON(ctx, "/v1/feeds", nil, &feeds); err != nil {

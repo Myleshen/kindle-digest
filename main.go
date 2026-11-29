@@ -31,6 +31,7 @@ type options struct {
 	send         bool
 	generateOnly bool
 	listFeeds    bool
+	backfill     bool
 	serve        string
 	since        string
 	until        string
@@ -44,6 +45,7 @@ func main() {
 	limit := flag.Int("limit", defaultCollectionLimit, "number of entries to export with -feed (1-500)")
 	send := flag.Bool("send", false, "email an on-demand run; without it on-demand runs are generate-only")
 	listFeeds := flag.Bool("list-feeds", false, "print feed ids and titles, then exit")
+	backfill := flag.Bool("backfill-manifests", false, "write manifests for old YYYY-MM-DD output directories, then exit")
 	serve := flag.String("serve", "", "serve the web UI on this address (e.g. 0.0.0.0:8090)")
 	since := flag.String("since", "", "window start: RFC3339, 2006-01-02T15:04 or 2006-01-02 (Asia/Kolkata)")
 	until := flag.String("until", "", "window end, exclusive; same formats as -since (default now)")
@@ -54,6 +56,7 @@ func main() {
 		limit:     *limit,
 		send:      *send,
 		listFeeds: *listFeeds,
+		backfill:  *backfill,
 		serve:     *serve,
 		since:     *since,
 		until:     *until,
@@ -105,6 +108,14 @@ func run(configPath string, opts options) error {
 	}
 
 	switch {
+	case opts.backfill:
+		client := newMinifluxClient(cfg.MinifluxURL, cfg.MinifluxAPIKey)
+		n, err := backfillManifests(context.Background(), cfg.OutputDir, client, log)
+		if err != nil {
+			return err
+		}
+		log.info("backfill: wrote %d manifest(s)", n)
+		return nil
 	case opts.listFeeds:
 		return runListFeeds(cfg, os.Stdout)
 	case opts.serve != "":

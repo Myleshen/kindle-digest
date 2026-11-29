@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -127,12 +128,21 @@ func writeRunManifest(outputDir string, m runManifest) (string, error) {
 // manifestPath validates an id from the web UI and resolves it inside
 // output_dir/runs, rejecting traversal and absolute paths.
 func manifestPath(outputDir, id string) (string, error) {
+	return runFilePath(outputDir, id, ".json")
+}
+
+// markedPath is the marked-read sidecar for one manifest.
+func markedPath(outputDir, id string) (string, error) {
+	return runFilePath(outputDir, id, ".marked.json")
+}
+
+func runFilePath(outputDir, id, suffix string) (string, error) {
 	if id == "" || id == "." || id == ".." || filepath.Base(id) != id ||
 		strings.ContainsAny(id, `/\`) || strings.ContainsRune(id, 0) {
 		return "", fmt.Errorf("invalid manifest id")
 	}
 	dir := filepath.Join(outputDir, runsDirName)
-	path := filepath.Join(dir, id+".json")
+	path := filepath.Join(dir, id+suffix)
 	rel, err := filepath.Rel(dir, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("invalid manifest id")
@@ -171,12 +181,81 @@ func loadRunManifest(outputDir, id string) (*runManifest, error) {
 	return &m, nil
 }
 
+// markedState is the sidecar written after a successful mark-read. The parts
+// map holds the entries marked in that call, keyed by part index. A sidecar
+// that does not exist means the manifest was never marked.
+type markedState struct {
+	MarkedAt time.Time      `json:"marked_at"`
+	Entries  int            `json:"entries"`
+	Parts    map[string]int `json:"parts"`
+}
+
+// writeMarkedState atomically replaces the sidecar for one manifest.
+func writeMarkedState(outputDir, id string, st markedState) error {
+	path, err := markedPath(outputDir, id)
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encoding marked state: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".marked-*.tmp")
+	if err != nil {
+		return fmt.Errorf("creating marked state: %w", err)
+	}
+	name := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(name)
+		return fmt.Errorf("writing marked state: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("closing marked state: %w", err)
+	}
+	if err := os.Rename(name, path); err != nil {
+		_ = os.Remove(name)
+		return fmt.Errorf("saving marked state: %w", err)
+	}
+	return nil
+}
+
+// loadMarkedState returns nil, nil when the manifest has no sidecar.
+func loadMarkedState(outputDir, id string) (*markedState, error) {
+	path, err := markedPath(outputDir, id)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading marked state: %w", err)
+	}
+	var st markedState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("parsing marked state: %w", err)
+	}
+	return &st, nil
+}
+
 // digestPartInfo is the template view of one manifest part.
 type digestPartInfo struct {
 	Index      int
 	File       string
 	Entries    int
 	EmailCount int
+	Marked     int
+}
+
+// digestMarkedInfo is the template view of a marked-read sidecar.
+type digestMarkedInfo struct {
+	At      time.Time
+	Entries int
 }
 
 // digestInfo is one manifest as shown in the dashboard's Recent digests card.
@@ -185,8 +264,10 @@ type digestInfo struct {
 	CreatedAt time.Time
 	Title     string
 	Mode      string
+	Since     time.Time
 	Parts     []digestPartInfo
 	Total     int
+	Marked    *digestMarkedInfo
 }
 
 // recentDigests returns the newest manifests, newest first.
@@ -198,7 +279,8 @@ func recentDigests(outputDir string, limit int) []digestInfo {
 	}
 	var list []digestInfo
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") ||
+			strings.HasSuffix(de.Name(), ".marked.json") {
 			continue
 		}
 		id := strings.TrimSuffix(de.Name(), ".json")
@@ -207,14 +289,30 @@ func recentDigests(outputDir string, limit int) []digestInfo {
 			continue
 		}
 		info := digestInfo{ID: id, CreatedAt: m.CreatedAt, Title: m.Title, Mode: m.Mode}
+		if m.Since != "" {
+			if t, err := time.Parse(time.RFC3339, m.Since); err == nil {
+				info.Since = t
+			}
+		}
+		st, err := loadMarkedState(outputDir, id)
+		if err != nil {
+			st = nil
+		}
 		for i, p := range m.Parts {
-			info.Parts = append(info.Parts, digestPartInfo{
+			part := digestPartInfo{
 				Index:      i,
 				File:       p.File,
 				Entries:    len(p.Entries),
 				EmailCount: p.EmailCount,
-			})
+			}
+			if st != nil {
+				part.Marked = st.Parts[strconv.Itoa(i)]
+			}
+			info.Parts = append(info.Parts, part)
 			info.Total += len(p.Entries)
+		}
+		if st != nil {
+			info.Marked = &digestMarkedInfo{At: st.MarkedAt, Entries: st.Entries}
 		}
 		list = append(list, info)
 	}
@@ -243,7 +341,8 @@ func pruneManifests(outputDir string, now time.Time) (int, error) {
 	}
 	removed := 0
 	for _, de := range entries {
-		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") ||
+			strings.HasSuffix(de.Name(), ".marked.json") {
 			continue
 		}
 		created := time.Time{}
@@ -259,6 +358,9 @@ func pruneManifests(outputDir string, now time.Time) (int, error) {
 		}
 		if err := os.Remove(filepath.Join(dir, de.Name())); err != nil {
 			return removed, fmt.Errorf("removing old manifest %s: %w", de.Name(), err)
+		}
+		if err := os.Remove(filepath.Join(dir, id+".marked.json")); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return removed, fmt.Errorf("removing marked state for %s: %w", de.Name(), err)
 		}
 		removed++
 	}

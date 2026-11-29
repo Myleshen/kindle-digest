@@ -183,6 +183,18 @@ Every successful run that writes parts — daily, windowed or collection, send o
 
 The **Recent digests** card on the dashboard lists the newest 10 manifests with a **Mark whole digest read** button and a **Mark read** button per part. Marking sends the manifest's entry ids to Miniflux's `PUT /v1/entries` in batches of 100; nothing outside the manifest is touched, already-read entries are harmless, and a non-2xx response is shown instead of a success message. It is one-way: the UI has no undo, so use Miniflux to restore entries if needed. A run that fails before writing parts, or whose send fails, leaves no manifest. Manifests older than 30 days are pruned at startup.
 
+A successful mark also writes a sidecar next to the manifest, `output_dir/runs/<timestamp>.marked.json`, recording when it happened and how many entries per part were marked. Each mark replaces the sidecar, so its counts reflect the last mark call only: mark one part and the digest badge reads `✓ 14 of 54`, mark the whole digest and it reads `✓ 54 of 54`. Marking the whole digest is the canonical total. The dashboard shows the badge on that digest and `✓ 14` on each marked part; the buttons stay, so marking again is harmless. A manifest without a sidecar counts as unmarked, and pruning removes the sidecar together with its manifest.
+
+Digests written before manifests existed can be added retrospectively with `-backfill-manifests`:
+
+```sh
+./kindle-digest -config config.json -backfill-manifests
+```
+
+For each `output_dir/YYYY-MM-DD/` directory that contains EPUBs but no manifest for that date, it queries Miniflux for entries published in `[date 06:45 IST, next day 06:45 IST)`, paging through `/v1/entries`, and writes one `mode: "backfill"` manifest pointing at the directory's first EPUB. It is idempotent: dates that already have a manifest are skipped without a query, so running it again writes nothing. It only reads from Miniflux and writes manifests — it never marks anything read.
+
+When the newest manifest records a `since` window, the dashboard shows an **Older unread** card: the Miniflux count of unread entries published before that `since` — the backlog no digest has covered. Marking it is manual and one-way: its **Mark N older entries as read** button marks exactly those entries (in the same 100-id batches) only when clicked, and the UI has no undo. It is never run automatically and only ever sets `status=read`; nothing else about those entries changes.
+
 Email newsletter items come from IMAP, not Miniflux, so they have no Miniflux read state and are never marked — each part reports its email count separately.
 
 ### ntfy notifications
