@@ -32,12 +32,14 @@ type manifestPart struct {
 // runManifest records what a digest or collection run exported so the web UI
 // can mark exactly those entries read later.
 type runManifest struct {
-	CreatedAt time.Time      `json:"created_at"`
-	Title     string         `json:"title"`
-	Mode      string         `json:"mode"`
-	Since     string         `json:"since"`
-	Until     string         `json:"until"`
-	Parts     []manifestPart `json:"parts"`
+	CreatedAt time.Time `json:"created_at"`
+	Title     string    `json:"title"`
+	Mode      string    `json:"mode"`
+	Since     string    `json:"since"`
+	Until     string    `json:"until"`
+	// MaxEntryID anchors the next daily run's late-arrival sweep.
+	MaxEntryID int64          `json:"max_entry_id"`
+	Parts      []manifestPart `json:"parts"`
 }
 
 // manifestParts turns packed parts into manifest records. IDs above zero are
@@ -74,14 +76,70 @@ func manifestTime(t time.Time) string {
 // after parts exist.
 func recordRunManifest(cfg *Config, title, mode string, since, until time.Time, parts []*part) error {
 	_, err := writeRunManifest(cfg.OutputDir, runManifest{
-		CreatedAt: time.Now(),
-		Title:     title,
-		Mode:      mode,
-		Since:     manifestTime(since),
-		Until:     manifestTime(until),
-		Parts:     manifestParts(parts),
+		CreatedAt:  time.Now(),
+		Title:      title,
+		Mode:       mode,
+		Since:      manifestTime(since),
+		Until:      manifestTime(until),
+		MaxEntryID: maxManifestEntryID(parts),
+		Parts:      manifestParts(parts),
 	})
 	return err
+}
+
+// maxManifestEntryID is the highest Miniflux id actually written; email entries
+// have synthetic negative ids and never count.
+func maxManifestEntryID(parts []*part) int64 {
+	var maxID int64
+	for _, pt := range parts {
+		for _, e := range pt.entries {
+			if e.ID > maxID {
+				maxID = e.ID
+			}
+		}
+	}
+	return maxID
+}
+
+// manifestBaseline returns the highest Miniflux entry id the runs actually
+// shipped, and every id those runs exported. Backfill manifests are skipped:
+// they are reconstructed from a published window after the fact, so they can
+// claim entries their EPUB never contained. Manifests without max_entry_id
+// (older or manual ones) fall back to the ids of their parts.
+func manifestBaseline(outputDir string) (int64, map[int64]bool) {
+	var baseline int64
+	seen := make(map[int64]bool)
+	dir := filepath.Join(outputDir, runsDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, seen
+	}
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") ||
+			strings.HasSuffix(de.Name(), ".marked.json") {
+			continue
+		}
+		id := strings.TrimSuffix(de.Name(), ".json")
+		m, err := loadRunManifest(outputDir, id)
+		if err != nil || !claimsExported(m) {
+			continue
+		}
+		baseline = max(baseline, m.MaxEntryID)
+		for _, p := range m.Parts {
+			for _, entryID := range p.Entries {
+				seen[entryID] = true
+				baseline = max(baseline, entryID)
+			}
+		}
+	}
+	return baseline, seen
+}
+
+// claimsExported reports whether a manifest's entry ids describe articles the
+// run actually shipped. Backfill manifests do not: they record a published
+// window queried later, which includes entries the old EPUB never held.
+func claimsExported(m *runManifest) bool {
+	return m.Mode != "backfill"
 }
 
 // writeRunManifest creates <output_dir>/runs if needed and writes the manifest
@@ -182,8 +240,9 @@ func loadRunManifest(outputDir, id string) (*runManifest, error) {
 }
 
 // markedState is the sidecar written after a successful mark-read. The parts
-// map holds the entries marked in that call, keyed by part index. A sidecar
-// that does not exist means the manifest was never marked.
+// map holds the entries marked so far per part index and accumulates across
+// calls, so a fully marked part stays fully marked. A sidecar that does not
+// exist means the manifest was never marked.
 type markedState struct {
 	MarkedAt time.Time      `json:"marked_at"`
 	Entries  int            `json:"entries"`
@@ -250,6 +309,8 @@ type digestPartInfo struct {
 	Entries    int
 	EmailCount int
 	Marked     int
+	// Full reports that every Miniflux entry in the part is recorded as marked.
+	Full bool
 }
 
 // digestMarkedInfo is the template view of a marked-read sidecar.
@@ -268,6 +329,8 @@ type digestInfo struct {
 	Parts     []digestPartInfo
 	Total     int
 	Marked    *digestMarkedInfo
+	// AllMarked reports that every part holding Miniflux entries is full.
+	AllMarked bool
 }
 
 // recentDigests returns the newest manifests, newest first.
@@ -308,8 +371,15 @@ func recentDigests(outputDir string, limit int) []digestInfo {
 			if st != nil {
 				part.Marked = st.Parts[strconv.Itoa(i)]
 			}
+			part.Full = part.Entries > 0 && part.Marked >= part.Entries
 			info.Parts = append(info.Parts, part)
 			info.Total += len(p.Entries)
+		}
+		info.AllMarked = info.Total > 0
+		for _, p := range info.Parts {
+			if p.Entries > 0 && !p.Full {
+				info.AllMarked = false
+			}
 		}
 		if st != nil {
 			info.Marked = &digestMarkedInfo{At: st.MarkedAt, Entries: st.Entries}

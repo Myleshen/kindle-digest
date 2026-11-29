@@ -30,6 +30,7 @@ header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;justify-con
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--ink)}
 .btn:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .btn[disabled]{opacity:.6;cursor:progress}
+.btn.done[disabled]{opacity:1;color:var(--muted);border-color:var(--border);cursor:default}
 .field{display:grid;gap:6px}
 label{font-weight:650;font-size:.9rem}
 input,select{min-height:44px;width:100%;background:#0e1217;color:var(--text);border:1px solid var(--control);border-radius:8px;padding:8px 12px;font:inherit}
@@ -155,7 +156,7 @@ dd{margin:2px 0 0;font-size:1.1rem}
 {{if .Marked}}<p class="marked mono" role="status">✓ {{.Marked.Entries}} of {{.Total}} marked read · {{time .Marked.At}}</p>{{end}}
 {{if .Total}}<form method="post" action="/mark-read">
 <input type="hidden" name="manifest" value="{{.ID}}">
-<button class="btn small" type="submit">Mark whole digest read</button>
+<button class="btn small" type="submit"{{if .AllMarked}} disabled{{end}}>{{if .AllMarked}}✓ Whole digest marked{{else}}Mark whole digest read{{end}}</button>
 </form>{{end}}
 <ul class="plain digest-parts">
 {{range .Parts}}<li>
@@ -165,7 +166,7 @@ dd{margin:2px 0 0;font-size:1.1rem}
 {{if .Entries}}<form method="post" action="/mark-read">
 <input type="hidden" name="manifest" value="{{$digest.ID}}">
 <input type="hidden" name="part" value="{{.Index}}">
-<button class="btn small" type="submit">Mark read</button>
+{{if .Full}}<button class="btn small done" type="submit" disabled>✓ Marked</button>{{else}}<button class="btn small" type="submit">Mark read</button>{{end}}
 </form>{{else}}<span class="muted">No Miniflux entries</span>{{end}}
 </li>{{end}}
 </ul>
