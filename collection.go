@@ -136,6 +136,10 @@ func runCollection(cfg *Config, log *logger, started time.Time, opts options) (*
 	now := time.Now().In(digestLocation)
 	date := now.Format("2006-01-02")
 	windowed := !opts.sinceTime.IsZero()
+	kind := kindCollection
+	if windowed {
+		kind = kindWindowed
+	}
 	since, until := opts.sinceTime, opts.untilTime
 	if windowed && until.IsZero() {
 		until = now
@@ -250,7 +254,7 @@ func runCollection(cfg *Config, log *logger, started time.Time, opts options) (*
 		log.info("send skipped: collection mode is generate-only (pass -send to email)")
 	}
 
-	if err := recordRunManifest(cfg, base, result.Mode, since, until, parts); err != nil {
+	if err := recordRunManifest(cfg, base, kind, result.Mode, since, until, parts); err != nil {
 		return result, fmt.Errorf("writing run manifest: %w", err)
 	}
 

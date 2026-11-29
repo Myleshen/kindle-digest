@@ -194,6 +194,10 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 	now := time.Now().In(digestLocation)
 	dateLabel := now.Format("2 Jan 2006")
 	windowed := !opts.sinceTime.IsZero()
+	kind := kindDaily
+	if windowed {
+		kind = kindWindowed
+	}
 	since, until := now.Add(-24*time.Hour), now
 	if windowed {
 		since = opts.sinceTime
@@ -329,7 +333,7 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 		log.info("send skipped: SMTP settings are incomplete (generate-only mode)")
 	}
 
-	if err := recordRunManifest(cfg, base, result.Mode, since, until, parts); err != nil {
+	if err := recordRunManifest(cfg, base, kind, result.Mode, since, until, parts); err != nil {
 		return result, fmt.Errorf("writing run manifest: %w", err)
 	}
 

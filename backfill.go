@@ -55,6 +55,7 @@ func backfillManifests(ctx context.Context, outputDir string, client *minifluxCl
 		_, err = writeRunManifest(outputDir, runManifest{
 			CreatedAt: since,
 			Title:     "Daily Digest - " + date.Format("2006-01-02"),
+			Kind:      kindBackfill,
 			Mode:      "backfill",
 			Since:     manifestTime(since),
 			Until:     manifestTime(until),

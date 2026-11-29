@@ -111,6 +111,9 @@ func TestBackfillManifestsSkipsExistingAndPages(t *testing.T) {
 	if m.Mode != "backfill" {
 		t.Errorf("mode = %q, want backfill", m.Mode)
 	}
+	if m.Kind != kindBackfill {
+		t.Errorf("kind = %q, want %q", m.Kind, kindBackfill)
+	}
 	if m.Title != "Daily Digest - 2026-11-28" {
 		t.Errorf("title = %q, want Daily Digest - 2026-11-28", m.Title)
 	}

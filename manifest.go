@@ -20,6 +20,15 @@ const (
 	maxRecentDigests  = 10
 )
 
+// manifestKind is which flags selected a run. Only daily runs move the
+// late-arrival anchor.
+const (
+	kindDaily      = "daily"
+	kindCollection = "collection"
+	kindWindowed   = "windowed"
+	kindBackfill   = "backfill"
+)
+
 // manifestPart is one EPUB of a run and the Miniflux entries it contains.
 // Email newsletters have synthetic negative ids and are counted, not listed.
 type manifestPart struct {
@@ -34,6 +43,7 @@ type manifestPart struct {
 type runManifest struct {
 	CreatedAt time.Time `json:"created_at"`
 	Title     string    `json:"title"`
+	Kind      string    `json:"kind"`
 	Mode      string    `json:"mode"`
 	Since     string    `json:"since"`
 	Until     string    `json:"until"`
@@ -74,10 +84,11 @@ func manifestTime(t time.Time) string {
 
 // recordRunManifest writes the manifest for a finished run. It is called only
 // after parts exist.
-func recordRunManifest(cfg *Config, title, mode string, since, until time.Time, parts []*part) error {
+func recordRunManifest(cfg *Config, title, kind, mode string, since, until time.Time, parts []*part) error {
 	_, err := writeRunManifest(cfg.OutputDir, runManifest{
 		CreatedAt:  time.Now(),
 		Title:      title,
+		Kind:       kind,
 		Mode:       mode,
 		Since:      manifestTime(since),
 		Until:      manifestTime(until),
@@ -101,13 +112,17 @@ func maxManifestEntryID(parts []*part) int64 {
 	return maxID
 }
 
-// manifestBaseline returns the highest Miniflux entry id the runs actually
-// shipped, and every id those runs exported. Backfill manifests are skipped:
-// they are reconstructed from a published window after the fact, so they can
-// claim entries their EPUB never contained. Manifests without max_entry_id
-// (older or manual ones) fall back to the ids of their parts.
+// manifestBaseline returns the late-arrival anchor and every id the runs
+// exported. Only daily manifests move the anchor: a collection or windowed
+// run can export a high id without covering the entries around it, so
+// anchoring on it could skip a late arrival for good. Every non-backfill
+// manifest still counts as delivered, so the sweep never re-exports what a
+// collection or windowed run already shipped. Backfill manifests count as
+// neither: they are reconstructed from a published window after the fact, so
+// they can claim entries their EPUB never contained. Manifests without
+// max_entry_id (older ones) fall back to the ids of their parts.
 func manifestBaseline(outputDir string) (int64, map[int64]bool) {
-	var baseline int64
+	var anchor int64
 	seen := make(map[int64]bool)
 	dir := filepath.Join(outputDir, runsDirName)
 	entries, err := os.ReadDir(dir)
@@ -124,22 +139,36 @@ func manifestBaseline(outputDir string) (int64, map[int64]bool) {
 		if err != nil || !claimsExported(m) {
 			continue
 		}
-		baseline = max(baseline, m.MaxEntryID)
+		daily := manifestKind(m) == kindDaily
+		if daily {
+			anchor = max(anchor, m.MaxEntryID)
+		}
 		for _, p := range m.Parts {
 			for _, entryID := range p.Entries {
 				seen[entryID] = true
-				baseline = max(baseline, entryID)
+				if daily {
+					anchor = max(anchor, entryID)
+				}
 			}
 		}
 	}
-	return baseline, seen
+	return anchor, seen
+}
+
+// manifestKind is the run kind. Manifests written before the field existed
+// are daily; backfill mode stays excluded by claimsExported either way.
+func manifestKind(m *runManifest) string {
+	if m.Kind == "" {
+		return kindDaily
+	}
+	return m.Kind
 }
 
 // claimsExported reports whether a manifest's entry ids describe articles the
 // run actually shipped. Backfill manifests do not: they record a published
 // window queried later, which includes entries the old EPUB never held.
 func claimsExported(m *runManifest) bool {
-	return m.Mode != "backfill"
+	return m.Mode != "backfill" && m.Kind != kindBackfill
 }
 
 // writeRunManifest creates <output_dir>/runs if needed and writes the manifest
