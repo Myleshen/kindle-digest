@@ -65,23 +65,24 @@ func (a *arrivalsAPI) sweepBaselines() []int64 {
 	return append([]int64(nil), a.afterIDs...)
 }
 
-// seedManifest writes a pre-existing real run manifest so the sweep has a
+// seedManifest writes a pre-existing daily run manifest so the sweep has a
 // baseline. seedBackfillManifest writes one reconstructed after the fact.
 func seedManifest(t *testing.T, out string, maxEntryID int64, ids ...int64) {
 	t.Helper()
-	seedManifestMode(t, out, "send", maxEntryID, ids...)
+	seedManifestKind(t, out, kindDaily, "send", maxEntryID, ids...)
 }
 
 func seedBackfillManifest(t *testing.T, out string, maxEntryID int64, ids ...int64) {
 	t.Helper()
-	seedManifestMode(t, out, "backfill", maxEntryID, ids...)
+	seedManifestKind(t, out, kindBackfill, "backfill", maxEntryID, ids...)
 }
 
-func seedManifestMode(t *testing.T, out, mode string, maxEntryID int64, ids ...int64) {
+func seedManifestKind(t *testing.T, out, kind, mode string, maxEntryID int64, ids ...int64) {
 	t.Helper()
 	_, err := writeRunManifest(out, runManifest{
 		CreatedAt:  time.Now().Add(-time.Hour),
 		Title:      "seed",
+		Kind:       kind,
 		Mode:       mode,
 		MaxEntryID: maxEntryID,
 		Parts:      []manifestPart{{File: "seed.epub", Entries: append([]int64{}, ids...), Feeds: []string{}}},
@@ -372,12 +373,130 @@ func TestLateArrivalsSkippedInWindowedAndCollectionModes(t *testing.T) {
 	}
 }
 
+// TestManifestBaselineAnchorIgnoresCollectionAndWindowed pins the fix: a
+// collection or windowed run can export a high id without covering what came
+// before it, so only daily manifests may move the anchor. Their ids still
+// count as exported.
+func TestManifestBaselineAnchorIgnoresCollectionAndWindowed(t *testing.T) {
+	out := t.TempDir()
+	seedManifest(t, out, 1261, 1261)
+	seedManifestKind(t, out, kindCollection, "send", 1290, 1290)
+	seedManifestKind(t, out, kindWindowed, "send", 1280, 1280)
+
+	baseline, seen := manifestBaseline(out)
+	if baseline != 1261 {
+		t.Errorf("baseline = %d, want 1261 (only the daily manifest anchors)", baseline)
+	}
+	for _, id := range []int64{1280, 1290} {
+		if !seen[id] {
+			t.Errorf("seen is missing %d recorded by a manual run: %v", id, seen)
+		}
+	}
+}
+
+func TestManifestLegacyManifestCountsAsDaily(t *testing.T) {
+	out := t.TempDir()
+	if _, err := writeRunManifest(out, runManifest{
+		CreatedAt:  time.Now().Add(-24 * time.Hour),
+		Title:      "legacy",
+		Mode:       "send",
+		MaxEntryID: 1261,
+		Parts:      []manifestPart{{File: "old.epub", Entries: []int64{1261}, Feeds: []string{}}},
+	}); err != nil {
+		t.Fatalf("writing legacy manifest: %v", err)
+	}
+	seedManifestKind(t, out, kindCollection, "send", 1290, 1290)
+
+	baseline, seen := manifestBaseline(out)
+	if baseline != 1261 {
+		t.Errorf("baseline = %d, want 1261 (manifest without kind counts as daily)", baseline)
+	}
+	if !seen[1290] {
+		t.Errorf("seen is missing collection id 1290: %v", seen)
+	}
+}
+
+func TestManifestBackfillKindExcludedFromAnchorAndSeen(t *testing.T) {
+	out := t.TempDir()
+	seedManifest(t, out, 1261, 1261)
+	// A kind-only backfill with a non-backfill mode must still be excluded.
+	seedManifestKind(t, out, kindBackfill, "send", 1270, 1268)
+
+	baseline, seen := manifestBaseline(out)
+	if baseline != 1261 {
+		t.Errorf("baseline = %d, want 1261 (kind backfill is excluded)", baseline)
+	}
+	if seen[1268] {
+		t.Errorf("backfill-only id 1268 counted as exported: %v", seen)
+	}
+}
+
+func TestLateArrivalsDedupeCoversCollectionAndWindowed(t *testing.T) {
+	now := time.Now().In(digestLocation)
+	out := t.TempDir()
+	seedManifest(t, out, 1261, 1261)
+	seedManifestKind(t, out, kindCollection, "send", 1290, 1290)
+	seedManifestKind(t, out, kindWindowed, "send", 1280, 1280)
+
+	window := []apiEntry{{ID: 1001, FeedID: 42, Title: "Window", Content: "<p>window</p>", PublishedAt: now.Add(-2 * time.Hour)}}
+	arrivals := []apiEntry{
+		{ID: 1290, FeedID: 42, Title: "Collected", Content: "<p>got</p>", PublishedAt: now.Add(-30 * time.Hour)},
+		{ID: 1280, FeedID: 42, Title: "Windowed", Content: "<p>got</p>", PublishedAt: now.Add(-29 * time.Hour)},
+		{ID: 1262, FeedID: 42, Title: "Genuinely late", Content: "<p>late</p>", PublishedAt: now.Add(-28 * time.Hour)},
+	}
+
+	result, api, m := runDailyIn(t, out, window, arrivals)
+	if result.Entries != 2 {
+		t.Fatalf("entries = %d, want 2 (window plus one new arrival)", result.Entries)
+	}
+	ids := manifestIDs(m)
+	for _, id := range []int64{1290, 1280} {
+		if countID(ids, id) != 0 {
+			t.Errorf("manifest entries = %v, must not repeat exported id %d", ids, id)
+		}
+	}
+	if countID(ids, 1262) != 1 {
+		t.Errorf("manifest entries = %v, want id 1262 exactly once", ids)
+	}
+	if got := api.sweepBaselines(); len(got) != 1 || got[0] != 1261 {
+		t.Errorf("after_entry_id calls = %v, want [1261] (not the collection/windowed max)", got)
+	}
+}
+
+func TestDailyManifestMovesAnchor(t *testing.T) {
+	now := time.Now().In(digestLocation)
+	out := t.TempDir()
+	seedManifest(t, out, 1261, 1261)
+
+	// First daily run ships one late arrival and writes a daily manifest.
+	first := []apiEntry{{ID: 1262, FeedID: 42, Title: "Late one", Content: "<p>late</p>", PublishedAt: now.Add(-30 * time.Hour)}}
+	if _, _, m := runDailyIn(t, out, nil, first); m.MaxEntryID != 1262 {
+		t.Fatalf("first manifest max_entry_id = %d, want 1262", m.MaxEntryID)
+	}
+
+	// The next run must sweep from that manifest, not from the seed.
+	second := []apiEntry{
+		{ID: 1262, FeedID: 42, Title: "Late one", Content: "<p>late</p>", PublishedAt: now.Add(-30 * time.Hour)},
+		{ID: 1263, FeedID: 42, Title: "Late two", Content: "<p>late</p>", PublishedAt: now.Add(-28 * time.Hour)},
+	}
+	result, api, m := runDailyIn(t, out, nil, second)
+	if result.Entries != 1 {
+		t.Fatalf("entries = %d, want only the new arrival 1263", result.Entries)
+	}
+	if !hasID(manifestIDs(m), 1263) {
+		t.Errorf("manifest entries = %v, want 1263", manifestIDs(m))
+	}
+	if got := api.sweepBaselines(); len(got) != 1 || got[0] != 1262 {
+		t.Errorf("after_entry_id calls = %v, want [1262] from the daily manifest", got)
+	}
+}
+
 func TestManifestMaxEntryIDRoundTrip(t *testing.T) {
 	out := t.TempDir()
 	parts := []*part{{path: filepath.Join(out, "digest.epub"), entries: []*preparedEntry{
 		{ID: 11}, {ID: 40}, {ID: -1_000_000},
 	}}}
-	if err := recordRunManifest(&Config{OutputDir: out}, "Daily Digest", "send", time.Time{}, time.Time{}, parts); err != nil {
+	if err := recordRunManifest(&Config{OutputDir: out}, "Daily Digest", kindDaily, "send", time.Time{}, time.Time{}, parts); err != nil {
 		t.Fatalf("recordRunManifest: %v", err)
 	}
 
@@ -404,6 +523,9 @@ func TestManifestMaxEntryIDRoundTrip(t *testing.T) {
 	}
 	if m.MaxEntryID != 40 {
 		t.Errorf("loaded max_entry_id = %d, want 40 (email ids never count)", m.MaxEntryID)
+	}
+	if m.Kind != kindDaily {
+		t.Errorf("kind = %q, want %q", m.Kind, kindDaily)
 	}
 	baseline, _ := manifestBaseline(out)
 	if baseline != 40 {
