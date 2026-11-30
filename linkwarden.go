@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,8 +26,7 @@ const (
 	defaultLinkwardenMax          = 10
 	maxLinkwardenMax              = 50
 
-	linkwardenTimeout  = 30 * time.Second
-	linkwardenPageSize = 50
+	linkwardenTimeout = 30 * time.Second
 	// Linkwarden ids are positive; digest entries get negative synthetic ids so
 	// manifests never mistake them for Miniflux entries.
 	linkwardenFeedIDBase = -2_000_000
@@ -138,10 +138,11 @@ func (c *linkwardenClient) ensureTag(ctx context.Context, name string) (lwTag, e
 	return lwTag{Name: want}, nil
 }
 
-// listLinks returns one page of links, oldest first, optionally filtered by
-// tag. tagID 0 means every link (the sweep).
-func (c *linkwardenClient) listLinks(ctx context.Context, tagID, cursor int64) ([]lwLink, error) {
-	q := url.Values{"sort": {"1"}} // Sort.DateOldestFirst
+// searchLinks returns one page of links for tagID (0 means every link), plus
+// the cursor for the next page. The server ignores sort and returns newest
+// first; allLinks restores the digest's oldest-first order.
+func (c *linkwardenClient) searchLinks(ctx context.Context, tagID, cursor int64) ([]lwLink, *int64, error) {
+	q := url.Values{}
 	if tagID != 0 {
 		q.Set("tagId", strconv.FormatInt(tagID, 10))
 	}
@@ -149,34 +150,48 @@ func (c *linkwardenClient) listLinks(ctx context.Context, tagID, cursor int64) (
 		q.Set("cursor", strconv.FormatInt(cursor, 10))
 	}
 	var page struct {
-		Response []lwLink `json:"response"`
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+		Data    struct {
+			Links      []lwLink `json:"links"`
+			NextCursor *int64   `json:"nextCursor"`
+		} `json:"data"`
 	}
-	if err := c.get(ctx, "/api/v1/links", q, &page); err != nil {
-		return nil, err
+	if err := c.get(ctx, "/api/v1/search", q, &page); err != nil {
+		return nil, nil, err
 	}
-	return page.Response, nil
+	if !page.Success {
+		return nil, nil, fmt.Errorf("search failed: %s", page.Message)
+	}
+	return page.Data.Links, page.Data.NextCursor, nil
 }
 
-// allLinks pages through every link. The API has no total; a short page ends
-// the walk, and a page that does not advance the cursor is a guard.
+// allLinks pages through every matching link by following nextCursor until it
+// is null. The search endpoint ignores sort, so the queue is then ordered by
+// creation time (id breaking ties) to keep the oldest saved links first.
 func (c *linkwardenClient) allLinks(ctx context.Context, tagID int64) ([]lwLink, error) {
 	var all []lwLink
 	var cursor int64
 	for {
-		page, err := c.listLinks(ctx, tagID, cursor)
+		page, next, err := c.searchLinks(ctx, tagID, cursor)
 		if err != nil {
 			return nil, err
 		}
 		all = append(all, page...)
-		if len(page) < linkwardenPageSize {
+		if next == nil {
 			break
 		}
-		last := page[len(page)-1].ID
-		if last == cursor {
-			break
+		if *next == cursor {
+			return nil, fmt.Errorf("search cursor did not advance past %d", cursor)
 		}
-		cursor = last
+		cursor = *next
 	}
+	sort.SliceStable(all, func(i, j int) bool {
+		if !all[i].CreatedAt.Equal(all[j].CreatedAt) {
+			return all[i].CreatedAt.Before(all[j].CreatedAt)
+		}
+		return all[i].ID < all[j].ID
+	})
 	return all, nil
 }
 
