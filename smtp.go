@@ -22,6 +22,12 @@ type mailer struct {
 	interval time.Duration
 }
 
+// sendMailer is the run's delivery step; tests replace it to exercise the
+// post-send bookkeeping without an SMTP server.
+var sendMailer = func(m *mailer, ctx context.Context, parts []*part, subject string) error {
+	return m.send(ctx, parts, subject)
+}
+
 // send emails one message per part, sequentially, with a pause between sends.
 func (m *mailer) send(ctx context.Context, parts []*part, subject string) error {
 	body := digestBody(parts, subject)

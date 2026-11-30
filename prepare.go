@@ -16,11 +16,14 @@ import (
 const (
 	perEntryImageBudget = 2_500_000
 	imageTimeout        = 10 * time.Second
-	maxConcurrentImages = 4
-	maxImageBytes       = 8 << 20
-	partOverhead        = 20_000
-	truncationReserve   = 50_000
-	minTruncatedHTML    = 10_000
+	maxConcurrentImages = 8
+	// maxConcurrentEntries bounds how many articles are prepared at once; the
+	// image semaphore inside those goroutines bounds the network work.
+	maxConcurrentEntries = 8
+	maxImageBytes        = 8 << 20
+	partOverhead         = 20_000
+	truncationReserve    = 50_000
+	minTruncatedHTML     = 10_000
 
 	// Chrome desktop user agent; some image hosts reject unknown clients.
 	chromeUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -51,13 +54,17 @@ type preparedImage struct {
 }
 
 type preparedEntry struct {
-	// ID is the Miniflux entry id, or a negative synthetic id for an email.
+	// ID is the Miniflux entry id, or a negative synthetic id for an email or
+	// Linkwarden link.
 	ID        int64
 	Title     string
 	FeedTitle string
 	Author    string
 	URL       string
 	Published time.Time
+	// LinkwardenID is the source link's id when this article came from
+	// Linkwarden; 0 otherwise.
+	LinkwardenID int64
 
 	dom      *html.Node
 	htmlBody string
@@ -90,7 +97,9 @@ func newImageDownloader() *imageDownloader {
 	}
 }
 
-func (d *imageDownloader) fetch(ctx context.Context, src, referer string) ([]byte, error) {
+// get takes a worker slot for the whole fetch-and-normalize step so decode
+// memory stays bounded along with the network requests.
+func (d *imageDownloader) get(ctx context.Context, src, referer string) ([]byte, error) {
 	select {
 	case d.sem <- struct{}{}:
 	case <-ctx.Done():
@@ -98,6 +107,14 @@ func (d *imageDownloader) fetch(ctx context.Context, src, referer string) ([]byt
 	}
 	defer func() { <-d.sem }()
 
+	raw, err := d.fetch(ctx, src, referer)
+	if err != nil {
+		return nil, err
+	}
+	return processImage(raw)
+}
+
+func (d *imageDownloader) fetch(ctx context.Context, src, referer string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, imageTimeout)
 	defer cancel()
 
@@ -140,7 +157,10 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 
 	stripElements(body)
 	imgNodes := collectImages(body)
-	referer := siteOrigin(feed.SiteURL)
+	referer := entry.Referer
+	if referer == "" {
+		referer = siteOrigin(feed.SiteURL)
+	}
 
 	type outcome struct {
 		data   []byte
@@ -161,10 +181,7 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 			wg.Add(1)
 			go func(i int, src string) {
 				defer wg.Done()
-				raw, err := downloads.fetch(ctx, src, referer)
-				if err == nil {
-					raw, err = processImage(raw)
-				}
+				raw, err := downloads.get(ctx, src, referer)
 				outcomes[i] = outcome{data: raw, err: err}
 			}(i, src)
 		}
@@ -173,13 +190,14 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 
 	feedTitle := displayFeedTitle(feed)
 	e := &preparedEntry{
-		ID:        entry.ID,
-		Title:     entry.Title,
-		FeedTitle: feedTitle,
-		Author:    entry.Author,
-		URL:       entry.URL,
-		Published: entry.PublishedAt,
-		dom:       body,
+		ID:           entry.ID,
+		Title:        entry.Title,
+		FeedTitle:    feedTitle,
+		Author:       entry.Author,
+		URL:          entry.URL,
+		Published:    entry.PublishedAt,
+		LinkwardenID: entry.LinkwardenID,
+		dom:          body,
 	}
 
 	for i, node := range imgNodes {
@@ -210,6 +228,46 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 		e.truncate(maxPart - truncationReserve)
 	}
 	return e, nil
+}
+
+// prepareAll prepares entries with a bounded worker pool, keeping the input
+// order in the output (the constants name each article's images).
+func prepareAll(ctx context.Context, entries []apiEntry, feeds map[int64]apiFeed, maxPart int, downloads *imageDownloader, log *logger) ([]*preparedEntry, error) {
+	slots := make([]*preparedEntry, len(entries))
+	sem := make(chan struct{}, maxConcurrentEntries)
+	var wg sync.WaitGroup
+	for i, entry := range entries {
+		wg.Add(1)
+		go func(i int, entry apiEntry) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], maxPart, downloads)
+			if err != nil {
+				log.error("skipping entry %d (%q): %v", entry.ID, entry.Title, err)
+				return
+			}
+			slots[i] = e
+		}(i, entry)
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prepared := make([]*preparedEntry, 0, len(entries))
+	for _, e := range slots {
+		if e != nil {
+			prepared = append(prepared, e)
+		}
+	}
+	if len(prepared) == 0 {
+		return nil, fmt.Errorf("no entries could be prepared")
+	}
+	return prepared, nil
 }
 
 // shrinkToFit removes bytes from a single entry that alone overflows a part.

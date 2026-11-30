@@ -31,11 +31,13 @@ const (
 
 // manifestPart is one EPUB of a run and the Miniflux entries it contains.
 // Email newsletters have synthetic negative ids and are counted, not listed.
+// Linkwarden links are recorded by their Linkwarden id in linkwarden_links.
 type manifestPart struct {
-	File       string   `json:"file"`
-	Entries    []int64  `json:"entries"`
-	Feeds      []string `json:"feeds"`
-	EmailCount int      `json:"email_count"`
+	File            string   `json:"file"`
+	Entries         []int64  `json:"entries"`
+	Feeds           []string `json:"feeds"`
+	EmailCount      int      `json:"email_count"`
+	LinkwardenLinks []int64  `json:"linkwarden_links,omitempty"`
 }
 
 // runManifest records what a digest or collection run exported so the web UI
@@ -60,9 +62,12 @@ func manifestParts(parts []*part) []manifestPart {
 		mp := manifestPart{File: filepath.Base(pt.path), Entries: []int64{}, Feeds: []string{}}
 		seen := make(map[string]bool)
 		for _, e := range pt.entries {
-			if e.ID > 0 {
+			switch {
+			case e.LinkwardenID != 0:
+				mp.LinkwardenLinks = append(mp.LinkwardenLinks, e.LinkwardenID)
+			case e.ID > 0:
 				mp.Entries = append(mp.Entries, e.ID)
-			} else {
+			default:
 				mp.EmailCount++
 			}
 			if e.FeedTitle != "" && !seen[e.FeedTitle] {
@@ -153,6 +158,35 @@ func manifestBaseline(outputDir string) (int64, map[int64]bool) {
 		}
 	}
 	return anchor, seen
+}
+
+// deliveredLinkwardenIDs returns every Linkwarden link id a send-mode manifest
+// shipped. Only sends count: a generate-only run mutated no tags, so its links
+// are still queued and must not be filtered out tomorrow.
+func deliveredLinkwardenIDs(outputDir string) map[int64]bool {
+	seen := make(map[int64]bool)
+	dir := filepath.Join(outputDir, runsDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return seen
+	}
+	for _, de := range entries {
+		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") ||
+			strings.HasSuffix(de.Name(), ".marked.json") {
+			continue
+		}
+		id := strings.TrimSuffix(de.Name(), ".json")
+		m, err := loadRunManifest(outputDir, id)
+		if err != nil || m.Mode != "send" {
+			continue
+		}
+		for _, p := range m.Parts {
+			for _, linkID := range p.LinkwardenLinks {
+				seen[linkID] = true
+			}
+		}
+	}
+	return seen
 }
 
 // manifestKind is the run kind. Manifests written before the field existed

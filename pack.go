@@ -113,12 +113,57 @@ func (p *packer) pack(entries []*preparedEntry, dir string) (parts []*part, err 
 		}
 	}
 
+	var mergeErr error
+	parts, mergeErr = p.mergeParts(parts, dir)
+	if mergeErr != nil {
+		return nil, mergeErr
+	}
+
 	for i, pt := range parts {
 		pt.path = filepath.Join(dir, fmt.Sprintf("%s, Part %d.epub", p.baseName, i+1))
 		if err := os.Rename(pt.tmpPath, pt.path); err != nil {
 			return nil, fmt.Errorf("naming part %d: %w", i+1, err)
 		}
 		pt.tmpPath = ""
+	}
+	return parts, nil
+}
+
+// mergeParts rejoins adjacent parts while their real built sizes fit under the
+// cap. Packing works on estimates that overstate compressed text, so text-heavy
+// parts routinely come out well under the limit; merging rebuilds the EPUB
+// because the Contents page, A–Z index and separators are per part.
+func (p *packer) mergeParts(parts []*part, dir string) ([]*part, error) {
+	for i := 0; i+1 < len(parts); {
+		a, b := parts[i], parts[i+1]
+		if a.size+b.size > int64(p.maxPart) {
+			i++
+			continue
+		}
+
+		merged := &part{entries: slices.Concat(a.entries, b.entries)}
+		f, err := os.CreateTemp(dir, ".part-*.epub")
+		if err != nil {
+			return parts, fmt.Errorf("creating merged part file: %w", err)
+		}
+		merged.tmpPath = f.Name()
+		if err := f.Close(); err != nil {
+			_ = os.Remove(merged.tmpPath)
+			return parts, fmt.Errorf("closing merged part file: %w", err)
+		}
+
+		size, err := p.build(merged.entries, merged.tmpPath)
+		if err != nil || size > int64(p.maxPart) {
+			_ = os.Remove(merged.tmpPath)
+			i++
+			continue
+		}
+
+		merged.size = size
+		_ = os.Remove(a.tmpPath)
+		_ = os.Remove(b.tmpPath)
+		parts[i] = merged
+		parts = slices.Delete(parts, i+1, i+2)
 	}
 	return parts, nil
 }

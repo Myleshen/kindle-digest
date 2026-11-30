@@ -188,20 +188,9 @@ func runCollection(cfg *Config, log *logger, started time.Time, opts options) (*
 	})
 
 	downloads := newImageDownloader()
-	prepared := make([]*preparedEntry, 0, len(entries))
-	for i, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], cfg.MaxPartBytes, downloads)
-		if err != nil {
-			log.error("skipping entry %d (%q): %v", entry.ID, entry.Title, err)
-			continue
-		}
-		prepared = append(prepared, e)
-	}
-	if len(prepared) == 0 {
-		return nil, fmt.Errorf("no entries could be prepared")
+	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, log)
+	if err != nil {
+		return nil, err
 	}
 
 	base := collectionBaseName(feed.Title, len(prepared), date)
@@ -247,7 +236,7 @@ func runCollection(cfg *Config, log *logger, started time.Time, opts options) (*
 	if opts.send && !opts.generateOnly {
 		result.Mode = "send"
 		m := &mailer{cfg: cfg, log: log, interval: sendInterval}
-		if err := m.send(ctx, parts, base); err != nil {
+		if err := sendMailer(m, ctx, parts, base); err != nil {
 			return result, err
 		}
 	} else {

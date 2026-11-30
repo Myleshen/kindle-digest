@@ -60,6 +60,17 @@ type Config struct {
 	IMAPPassword   string        `json:"imap_password"`
 	MaxEmailsTotal int           `json:"max_emails_total"`
 	EmailSources   []EmailSource `json:"email_sources"`
+
+	// Linkwarden sources are on only when the url and token are set together;
+	// a partial block is a fatal config error. The tag names gate the queue
+	// ("kindle"), park links that never extract ("kindle-skipped") and record
+	// delivered ones ("kindle-completed").
+	LinkwardenURL          string `json:"linkwarden_url"`
+	LinkwardenToken        string `json:"linkwarden_token"`
+	LinkwardenTag          string `json:"linkwarden_tag"`
+	LinkwardenSkippedTag   string `json:"linkwarden_skipped_tag"`
+	LinkwardenCompletedTag string `json:"linkwarden_completed_tag"`
+	LinkwardenMax          int    `json:"linkwarden_max"`
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -87,6 +98,20 @@ func loadConfig(path string) (*Config, error) {
 	for i := range cfg.EmailSources {
 		if cfg.EmailSources[i].MaxPerDay == 0 {
 			cfg.EmailSources[i].MaxPerDay = defaultMaxPerSource
+		}
+	}
+	if cfg.linkwardenBlockSet() {
+		if cfg.LinkwardenTag == "" {
+			cfg.LinkwardenTag = defaultLinkwardenTag
+		}
+		if cfg.LinkwardenSkippedTag == "" {
+			cfg.LinkwardenSkippedTag = defaultLinkwardenSkippedTag
+		}
+		if cfg.LinkwardenCompletedTag == "" {
+			cfg.LinkwardenCompletedTag = defaultLinkwardenCompletedTag
+		}
+		if cfg.LinkwardenMax == 0 {
+			cfg.LinkwardenMax = defaultLinkwardenMax
 		}
 	}
 	if err := cfg.validate(); err != nil {
@@ -203,7 +228,55 @@ func (c *Config) validate() error {
 			}
 		}
 	}
+
+	if c.linkwardenBlockSet() {
+		var missing []string
+		if strings.TrimSpace(c.LinkwardenURL) == "" {
+			missing = append(missing, "linkwarden_url")
+		}
+		if strings.TrimSpace(c.LinkwardenToken) == "" {
+			missing = append(missing, "linkwarden_token")
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("linkwarden settings are incomplete: missing %s", strings.Join(missing, ", "))
+		}
+		u, err := url.Parse(c.LinkwardenURL)
+		if err != nil {
+			return fmt.Errorf("linkwarden_url %q is not a valid URL: %w", c.LinkwardenURL, err)
+		}
+		if u.Scheme != "http" && u.Scheme != "https" {
+			return fmt.Errorf("linkwarden_url must be http or https, got %q", u.Scheme)
+		}
+		if u.Host == "" {
+			return fmt.Errorf("linkwarden_url %q has no host", c.LinkwardenURL)
+		}
+		if c.LinkwardenMax < 1 || c.LinkwardenMax > maxLinkwardenMax {
+			return fmt.Errorf("linkwarden_max must be between 1 and %d, got %d", maxLinkwardenMax, c.LinkwardenMax)
+		}
+		gate, skipped, completed := c.linkwardenTags()
+		for _, tag := range []string{gate, skipped, completed} {
+			if strings.TrimSpace(tag) == "" {
+				return fmt.Errorf("linkwarden tag names must not be empty")
+			}
+		}
+		if strings.EqualFold(gate, skipped) || strings.EqualFold(gate, completed) ||
+			strings.EqualFold(skipped, completed) {
+			return fmt.Errorf("linkwarden_tag, linkwarden_skipped_tag and linkwarden_completed_tag must be distinct")
+		}
+	}
 	return nil
+}
+
+// linkwardenBlockSet reports whether any Linkwarden field was configured, so a
+// partial block fails validation instead of being silently ignored.
+func (c *Config) linkwardenBlockSet() bool {
+	return c.LinkwardenURL != "" || c.LinkwardenToken != "" || c.LinkwardenTag != "" ||
+		c.LinkwardenSkippedTag != "" || c.LinkwardenCompletedTag != "" || c.LinkwardenMax != 0
+}
+
+// linkwardenEnabled reports whether the block is complete enough to run.
+func (c *Config) linkwardenEnabled() bool {
+	return c.LinkwardenURL != "" && c.LinkwardenToken != ""
 }
 
 // sendMode reports whether the digest should be emailed or only generated.

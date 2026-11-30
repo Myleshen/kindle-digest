@@ -35,6 +35,12 @@ type apiEntry struct {
 	Author      string    `json:"author"`
 	Content     string    `json:"content"`
 	PublishedAt time.Time `json:"published_at"`
+	// Referer overrides the feed's site URL when images are fetched; the
+	// Linkwarden source sets it per link.
+	Referer string `json:"-"`
+	// LinkwardenID is set only for entries sourced from Linkwarden, so the
+	// manifest can record delivered link ids.
+	LinkwardenID int64 `json:"-"`
 }
 
 type entriesPage struct {

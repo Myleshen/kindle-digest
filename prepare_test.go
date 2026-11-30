@@ -5,15 +5,131 @@ import (
 	"context"
 	"fmt"
 	"image"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/net/html"
 )
+
+// imageFlightServer serves distinct PNGs per path and records the peak number
+// of requests in flight.
+func imageFlightServer(t *testing.T, delay time.Duration) (*httptest.Server, *atomic.Int64) {
+	t.Helper()
+	var inFlight, peak atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(delay)
+		var n, k int
+		if _, err := fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/"), "e%di%d.png", &n, &k); err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(makeTestPNG(40+10*n, 20+5*k, false))
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &peak
+}
+
+func TestPrepareAllDownloadsImagesConcurrentlyInOrder(t *testing.T) {
+	srv, peak := imageFlightServer(t, 25*time.Millisecond)
+	const articles = 6
+	var entries []apiEntry
+	for n := 0; n < articles; n++ {
+		var b strings.Builder
+		fmt.Fprintf(&b, "<p>article %d</p>", n)
+		for k := 1; k <= 3; k++ {
+			fmt.Fprintf(&b, `<img src="%s/e%di%d.png">`, srv.URL, n, k)
+		}
+		entries = append(entries, apiEntry{
+			ID: int64(n + 1), FeedID: 1, Title: fmt.Sprintf("article %d", n),
+			Content: b.String(), PublishedAt: time.Now(),
+		})
+	}
+	feeds := map[int64]apiFeed{1: {ID: 1, Title: "Feed"}}
+
+	prepared, err := prepareAll(context.Background(), entries, feeds, defaultMaxPartBytes,
+		newImageDownloader(), &logger{buf: io.Discard})
+	if err != nil {
+		t.Fatalf("prepareAll: %v", err)
+	}
+	if len(prepared) != articles {
+		t.Fatalf("prepared = %d, want %d", len(prepared), articles)
+	}
+	if got := peak.Load(); got <= 1 || got > maxConcurrentImages {
+		t.Errorf("peak in-flight image requests = %d, want 2..%d", got, maxConcurrentImages)
+	}
+	for n, e := range prepared {
+		if len(e.images) != 3 {
+			t.Fatalf("article %d images = %d, want 3", n, len(e.images))
+		}
+		for k, img := range e.images {
+			wantName := fmt.Sprintf("e%d-i%d.jpg", n+1, k+1)
+			if img.Filename != wantName {
+				t.Errorf("article %d image %d filename = %q, want %q", n, k, img.Filename, wantName)
+			}
+			decoded, _, err := image.Decode(bytes.NewReader(img.Data))
+			if err != nil {
+				t.Fatalf("article %d image %d decode: %v", n, k, err)
+			}
+			if got, want := decoded.Bounds().Dx(), 40+10*n; got != want {
+				t.Errorf("article %d image %d width = %d, want %d (bytes landed in the wrong article)", n, k, got, want)
+			}
+		}
+	}
+}
+
+func TestPrepareAllSkipsFailedImage(t *testing.T) {
+	ok := atomic.Int64{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "bad.png") {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		ok.Add(1)
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(makeTestPNG(60, 30, false))
+	}))
+	defer srv.Close()
+
+	entry := apiEntry{
+		ID: 1, FeedID: 1, Title: "partial", PublishedAt: time.Now(),
+		Content: `<p>body</p><img src="` + srv.URL + `/a.png">` +
+			`<img src="` + srv.URL + `/bad.png"><img src="` + srv.URL + `/c.png">`,
+	}
+	prepared, err := prepareAll(context.Background(), []apiEntry{entry},
+		map[int64]apiFeed{1: {ID: 1, Title: "Feed"}}, defaultMaxPartBytes,
+		newImageDownloader(), &logger{buf: io.Discard})
+	if err != nil {
+		t.Fatalf("prepareAll: %v", err)
+	}
+	if len(prepared) != 1 {
+		t.Fatalf("prepared = %d, want 1 (a failed image must not drop the article)", len(prepared))
+	}
+	e := prepared[0]
+	if len(e.images) != 2 || e.images[0].Filename != "e1-i1.jpg" || e.images[1].Filename != "e1-i3.jpg" {
+		t.Errorf("images = %+v, want e1-i1.jpg and e1-i3.jpg", e.images)
+	}
+	if got := strings.Count(e.HTML(), "[image unavailable]"); got != 1 {
+		t.Errorf("unavailable placeholders = %d, want 1", got)
+	}
+	if ok.Load() != 2 {
+		t.Errorf("successful image downloads = %d, want 2", ok.Load())
+	}
+}
 
 func TestPrepareEntrySanitizesAndRewritesImages(t *testing.T) {
 	var gotUA, gotReferer string

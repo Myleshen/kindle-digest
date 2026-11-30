@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -37,6 +38,8 @@ type options struct {
 	until        string
 	sinceTime    time.Time
 	untilTime    time.Time
+	lwSweep      bool
+	lwSweepApply bool
 }
 
 func main() {
@@ -49,17 +52,21 @@ func main() {
 	serve := flag.String("serve", "", "serve the web UI on this address (e.g. 0.0.0.0:8090)")
 	since := flag.String("since", "", "window start: RFC3339, 2006-01-02T15:04 or 2006-01-02 (Asia/Kolkata)")
 	until := flag.String("until", "", "window end, exclusive; same formats as -since (default now)")
+	lwSweep := flag.Bool("linkwarden-sweep", false, "classify every Linkwarden link (dry run, no tag changes), then exit")
+	lwSweepApply := flag.Bool("linkwarden-sweep-apply", false, "apply the Linkwarden sweep classification as tags, then exit")
 	flag.Parse()
 
 	opts := options{
-		feed:      *feed,
-		limit:     *limit,
-		send:      *send,
-		listFeeds: *listFeeds,
-		backfill:  *backfill,
-		serve:     *serve,
-		since:     *since,
-		until:     *until,
+		feed:         *feed,
+		limit:        *limit,
+		send:         *send,
+		listFeeds:    *listFeeds,
+		backfill:     *backfill,
+		serve:        *serve,
+		since:        *since,
+		until:        *until,
+		lwSweep:      *lwSweep,
+		lwSweepApply: *lwSweepApply,
 	}
 	if err := run(*configPath, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "kindle-digest: %v\n", err)
@@ -87,6 +94,9 @@ func run(configPath string, opts options) error {
 	}
 	if opts.send && opts.feed == "" && opts.since == "" {
 		return fmt.Errorf("-send requires -feed or -since (daily mode sends automatically from the config)")
+	}
+	if opts.lwSweep && opts.lwSweepApply {
+		return fmt.Errorf("-linkwarden-sweep and -linkwarden-sweep-apply are mutually exclusive; the apply flag runs the sweep too")
 	}
 
 	started := time.Now()
@@ -132,6 +142,11 @@ func run(configPath string, opts options) error {
 
 	var result *runResult
 	switch {
+	case opts.lwSweep || opts.lwSweepApply:
+		if !cfg.linkwardenEnabled() {
+			return fmt.Errorf("linkwarden_url and linkwarden_token are required for the Linkwarden sweep")
+		}
+		return runLinkwardenSweep(cfg, log, opts.lwSweepApply)
 	case opts.feed != "":
 		result, err = runCollection(cfg, log, started, opts)
 	default:
@@ -208,6 +223,7 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 	}
 
 	client := newMinifluxClient(cfg.MinifluxURL, cfg.MinifluxAPIKey)
+	fetchStart := time.Now()
 	feeds, err := client.fetchFeeds(ctx)
 	if err != nil {
 		return nil, err
@@ -244,10 +260,25 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 		entries = append(entries, emailEntries(emails, feeds)...)
 	}
 
+	fetchDur := time.Since(fetchStart)
+
+	var linkwarden *linkwardenPending
+	var linkwardenFailures int
+	var linkwardenDur time.Duration
+	if cfg.linkwardenEnabled() {
+		lwStart := time.Now()
+		linkwarden, linkwardenFailures = collectLinkwarden(ctx, cfg, log, deliveredLinkwardenIDs(cfg.OutputDir))
+		linkwardenDur = time.Since(lwStart)
+		entries = append(entries, linkwardenEntries(linkwarden, feeds)...)
+	}
+	sourceFailure := func() error {
+		return errors.Join(emailFailureError(emailFailures), linkwardenFailureError(linkwardenFailures))
+	}
+
 	if len(entries) == 0 {
 		log.info("no entries in window (published in [%s, %s))",
 			since.Format(time.RFC3339), until.Format(time.RFC3339))
-		return &runResult{Windowed: windowed}, emailFailureError(emailFailures)
+		return &runResult{Windowed: windowed}, sourceFailure()
 	}
 
 	sortEntriesByFeed(entries, feeds)
@@ -255,21 +286,12 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 		len(entries), len(feeds), since.Format(time.RFC3339), until.Format(time.RFC3339))
 
 	downloads := newImageDownloader()
-	prepared := make([]*preparedEntry, 0, len(entries))
-	for i, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], cfg.MaxPartBytes, downloads)
-		if err != nil {
-			log.error("skipping entry %d (%q): %v", entry.ID, entry.Title, err)
-			continue
-		}
-		prepared = append(prepared, e)
+	prepareStart := time.Now()
+	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, log)
+	if err != nil {
+		return nil, err
 	}
-	if len(prepared) == 0 {
-		return nil, fmt.Errorf("no entries could be prepared")
-	}
+	prepareDur := time.Since(prepareStart)
 
 	outDir := filepath.Join(cfg.OutputDir, now.Format("2006-01-02"))
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -293,10 +315,12 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 			return e.shrinkToFit(cfg.MaxPartBytes)
 		},
 	}
+	packStart := time.Now()
 	parts, err := p.pack(prepared, outDir)
 	if err != nil {
 		return nil, fmt.Errorf("packing digest: %w", err)
 	}
+	buildDur := time.Since(packStart)
 
 	var totalBytes int64
 	for i, pt := range parts {
@@ -322,9 +346,12 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 	if !opts.generateOnly && digestSendEnabled(cfg, windowed, opts.send) {
 		result.Mode = "send"
 		m := &mailer{cfg: cfg, log: log, interval: sendInterval}
-		if err := m.send(ctx, parts, subject); err != nil {
+		if err := sendMailer(m, ctx, parts, subject); err != nil {
 			return result, err
 		}
+		// Only a sent digest moves Linkwarden tags. Generate-only runs and
+		// failed sends leave every link exactly where the user put it.
+		linkwardenFailures += applyLinkwardenMutations(ctx, cfg, log, linkwarden, parts)
 	} else if windowed && cfg.sendMode() {
 		log.info("send skipped: on-demand runs are generate-only without -send")
 	} else if cfg.KindleEmail == "" {
@@ -339,8 +366,11 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 
 	log.info("summary: entries=%d parts=%d bytes=%d mode=%s duration=%s",
 		len(prepared), len(parts), totalBytes, result.Mode, result.Duration)
-	if err := emailFailureError(emailFailures); err != nil {
-		log.error("email sources: %d error(s); the digest above was built without the failed emails", emailFailures)
+	log.info("timings: fetch=%.1fs linkwarden=%.1fs prepare=%.1fs build=%.1fs total=%.1fs",
+		fetchDur.Seconds(), linkwardenDur.Seconds(), prepareDur.Seconds(),
+		buildDur.Seconds(), time.Since(started).Seconds())
+	if err := sourceFailure(); err != nil {
+		log.error("sources: the digest above was built without the failed source(s): %v", err)
 		return result, err
 	}
 	return result, nil
@@ -353,4 +383,13 @@ func emailFailureError(failures int) error {
 		return nil
 	}
 	return fmt.Errorf("email collection had %d error(s); see the log", failures)
+}
+
+// linkwardenFailureError is the same policy for the Linkwarden source: the
+// digest still builds and sends, and the run exits non-zero.
+func linkwardenFailureError(failures int) error {
+	if failures == 0 {
+		return nil
+	}
+	return fmt.Errorf("linkwarden had %d error(s); see the log", failures)
 }
