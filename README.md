@@ -10,9 +10,10 @@ A single-binary Go CLI that turns a [Miniflux](https://miniflux.app) newsreader'
 - Builds EPUB3 volumes with a generated cover, e-ink-friendly CSS and one section per article.
 - Groups the daily digest by feed: sections are alphabetical by feed title (case-insensitive), articles are newest first, and each feed opens on a separator page with its title, article count and publication dates.
 - Adds a hand-built Contents page per part linking to those feed sections, plus an A–Z Index of every article in the part (`#` for titles starting with a digit, symbol or non-ASCII letter). Collection exports get the Index only.
-- Greedy-packs articles into parts, backing off to the last feed boundary instead of splitting a feed when the shortened part stays at least half full.
+- Greedy-packs articles into parts, backing off to the last feed boundary instead of splitting a feed when the shortened part stays at least half full, then merges adjacent parts whose real built sizes fit the cap.
 - Emails each part to your `@kindle.com` address, one message per part, or runs generate-only when mail settings are absent.
 - Optionally folds newsletter emails into the same digest, read read-only over IMAP: one entry per email, grouped under the source's name, with images stripped.
+- Optionally drains a [Linkwarden](https://linkwarden.app) tag queue into the same digest: each readability-tested link becomes an article under one `Linkwarden` section, and links are retagged only after the digest was actually sent.
 - Serves an optional single-page web UI (`-serve`) to trigger today's digest or a custom feed/window run and watch its status.
 - Writes a JSON run manifest per digest, so the web UI can mark exactly the exported Miniflux entries as read with one click.
 - Logs to a file and exits non-zero on failure.
@@ -87,7 +88,13 @@ A complete config looks like this:
       "subject_match": "",
       "max_per_day": 1
     }
-  ]
+  ],
+  "linkwarden_url": "https://linkwarden.example.com",
+  "linkwarden_token": "linkwarden-api-token",
+  "linkwarden_tag": "kindle",
+  "linkwarden_skipped_tag": "kindle-skipped",
+  "linkwarden_completed_tag": "kindle-completed",
+  "linkwarden_max": 10
 }
 ```
 
@@ -155,6 +162,30 @@ Failures never block the digest: if a folder cannot be read, the error is logged
 
 Email bodies are used as-is: links in them are never fetched or followed, and no remote content is downloaded from them. `email_sources` empty (or absent) turns the feature off entirely and all IMAP fields are ignored.
 
+### Linkwarden queue
+
+Point `linkwarden_url` and `linkwarden_token` at your Linkwarden instance to read the links carrying the `linkwarden_tag` (default `kindle`) into the same digest. Each accepted link becomes one article under a single `Linkwarden` section, which merges alphabetically with the feed and email sections in Contents and the A–Z Index. The title is the link name (or the URL hostname when it is empty) and the byline uses the link description.
+
+Per run, oldest link first:
+
+- **Readable:** the page is fetched with a desktop user agent and read as an article. At least 800 characters of extracted text makes it an article. Images are downloaded and compressed like any other article's.
+- **Skipped:** fewer than 800 characters, a permanent HTTP error (4xx such as 404/410/403) or a non-article domain (YouTube, Vimeo, X/Twitter, Reddit, GitHub, Stack Overflow). These do not count toward the cap and are moved to `linkwarden_skipped_tag` after a send. Links whose type is not `url` (PDF, image, …) are left queued untouched.
+- **Transient:** timeouts, DNS failures and 5xx responses after one retry. The link stays in the gate for tomorrow; it does not count toward the cap.
+- **Cap:** at most `linkwarden_max` (default 10, 1–50) readable links per digest. The rest stay queued in order for tomorrow.
+
+The queue is only mutated **after a digest was actually emailed**: delivered links move from the gate tag to `linkwarden_completed_tag`, skipped ones to `linkwarden_skipped_tag`. Every other tag on the link is preserved. Generate-only runs, failed sends and the whole sweep below without `-linkwarden-sweep-apply` change nothing. Linkwarden API failures are logged, the RSS and email digest still builds and sends, and the process exits non-zero at the end.
+
+Delivered link ids are recorded in the run manifest (`linkwarden_links`) and any id a send-mode manifest already shipped is skipped, so a crash between the send and the tag swap cannot deliver the same link twice.
+
+Before turning this on for a large library, classify it once:
+
+```sh
+./kindle-digest -config config.json -linkwarden-sweep          # dry run: counts and samples only
+./kindle-digest -config config.json -linkwarden-sweep-apply    # writes the tags
+```
+
+The sweep pages through every link, ignores links that already carry any of the three kindle tags, and fetches the remaining URL links two at a time with a 20-second timeout and one retry. It reports scanned, readable, skipped and transient counts plus up to 10 sample titles per class and the elapsed time. `-linkwarden-sweep-apply` writes the gate tag for readable links and the skipped tag for thin ones, preserving every other tag; transient links are left alone.
+
 ### Web UI
 
 `-serve <addr>` starts a small dashboard. The config must set `web_token`; the process refuses to start without it and never logs the token. Sign in once with that token and the browser keeps an HttpOnly cookie for 30 days.
@@ -182,10 +213,13 @@ Every successful run that writes parts — daily, windowed or collection, send o
   "max_entry_id": 1235,
   "parts": [
     {"file": "Daily Digest - 28 Nov 2026, Part 1.epub",
-     "entries": [1234, 1235], "feeds": ["Example Feed"], "email_count": 0}
+     "entries": [1234, 1235], "feeds": ["Example Feed"], "email_count": 0,
+     "linkwarden_links": [318, 322]}
   ]
 }
 ```
+
+`entries` are Miniflux entries (markable as read), `email_count` counts newsletters, and `linkwarden_links` records the Linkwarden link ids a send-mode run delivered. Linkwarden ids are only deduped from send-mode manifests: a generate-only run records what it built but changed no tags, so those links are still queued for the next run.
 
 The **Recent digests** card on the dashboard lists the newest 10 manifests with a **Mark whole digest read** button and a **Mark read** button per part. Marking sends the manifest's entry ids to Miniflux's `PUT /v1/entries` in batches of 100; nothing outside the manifest is touched, already-read entries are harmless, and a non-2xx response is shown instead of a success message. It is one-way: the UI has no undo, so use Miniflux to restore entries if needed. A run that fails before writing parts, or whose send fails, leaves no manifest. Manifests older than 30 days are pruned at startup.
 
@@ -260,6 +294,12 @@ services:
 | `email_sources[].from_name` | Sender display name, matched exactly | Optional |
 | `email_sources[].subject_match` | Case-insensitive subject substring | Optional |
 | `email_sources[].max_per_day` | Newest emails kept per source per run | Default `1` |
+| `linkwarden_url` | Base URL of your Linkwarden instance, e.g. `https://linkwarden.example.com` | Optional; required together with `linkwarden_token` |
+| `linkwarden_token` | Linkwarden API token (sent as a bearer token) | Optional; required together with `linkwarden_url` |
+| `linkwarden_tag` | Tag whose links are queued for the digest | Default `kindle`; must differ from the other two |
+| `linkwarden_skipped_tag` | Tag applied to links that never extract as an article | Default `kindle-skipped` |
+| `linkwarden_completed_tag` | Tag applied to links the digest delivered | Default `kindle-completed` |
+| `linkwarden_max` | Most Linkwarden articles per digest | Default `10`; 1–50 |
 
 Mode rules:
 
@@ -289,12 +329,15 @@ The generated CSS is tuned for e-ink readers and for the Kindle's own accessibil
 
 1. **Fetch** — lists feeds and pages through `/v1/entries` for entries inside the window (last 24 hours by default, or `-since`/`-until`), sorted by feed title and newest first.
 2. **Email sources** — when configured, reads each folder read-only over IMAP, filters by sender, window and caps, and decodes the selected messages into entries alongside the feed entries.
-3. **Sanitize** — parses each entry's HTML, drops non-content elements, and rewrites image references. Email bodies skip image handling entirely; their images were already stripped.
+3. **Sanitize** — parses each entry's HTML, drops non-content elements, and rewrites image references. Email bodies skip image handling entirely; their images were already stripped. Linkwarden links are fetched first and reduced to their `<article>`/`<main>` content.
 4. **Images** — downloads each image concurrently (bounded), flattens it onto white, downscales to ≤800px wide, re-encodes as JPEG q75, and drops the largest images if an article exceeds its 2.5 MB image budget.
 5. **Build** — groups the digest by feed or email source with a separator, Contents and Index page per part (collection mode gets the Index only), and writes each EPUB3.
-6. **Pack** — greedily fills parts by estimated size, pulls each cut back to the last feed boundary if the shortened part is still at least half of `max_part_bytes`, then verifies the real file size against the 50 MB hard cap, splitting or shrinking only when it overflows.
-7. **Send** — emails each part to the Kindle address over authenticated TLS SMTP, then exits non-zero if anything failed.
-8. **Record** — writes the run manifest under `output_dir/runs` with each part's file, Miniflux entry ids, feed titles and email count.
+6. **Pack** — greedily fills parts by estimated size, pulls each cut back to the last feed boundary if the shortened part is still at least half of `max_part_bytes`, then verifies the real file size against the 50 MB hard cap, splitting or shrinking only when it overflows. Finally, adjacent parts whose real built sizes together fit `max_part_bytes` are rebuilt as a single part, so estimates that overstate compressed text do not leave the run with two half-empty volumes; a merge that fails or overflows keeps the originals.
+7. **Send** — emails each part to the Kindle address over authenticated TLS SMTP.
+8. **Retag** — after a successful send, moves the delivered Linkwarden links to `linkwarden_completed_tag` and the skipped ones to `linkwarden_skipped_tag`, then exits non-zero if anything failed.
+9. **Record** — writes the run manifest under `output_dir/runs` with each part's file, Miniflux entry ids, feed titles, email count and delivered Linkwarden link ids.
+
+Every digest run also logs a `timings:` line — `fetch=… linkwarden=… prepare=… build=… total=…` — so a slow source, image set or pack step is visible without timing the whole run.
 
 ## License
 

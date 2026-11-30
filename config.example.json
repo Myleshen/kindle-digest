@@ -29,5 +29,11 @@
       "subject_match": "",
       "max_per_day": 1
     }
-  ]
+  ],
+  "linkwarden_url": "",
+  "linkwarden_token": "",
+  "linkwarden_tag": "kindle",
+  "linkwarden_skipped_tag": "kindle-skipped",
+  "linkwarden_completed_tag": "kindle-completed",
+  "linkwarden_max": 10
 }
