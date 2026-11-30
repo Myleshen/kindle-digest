@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,18 +17,21 @@ import (
 	"time"
 )
 
-// fakeLinkwarden serves the four endpoints the tool uses. Tag pagination is
-// two per page so the cursor loop is exercised; links page at the real 50.
+// fakeLinkwarden serves the endpoints the tool uses. Tag pagination is two
+// per page so the cursor loop is exercised; link search pages at linkPage.
 type fakeLinkwarden struct {
-	mu         sync.Mutex
-	tags       []lwTag
-	links      []lwLink
-	tagPage    int
-	nextTagID  int64
-	postFail   bool
-	listFail   bool
-	postBodies []string
-	updates    []fakeLinkUpdate
+	mu            sync.Mutex
+	tags          []lwTag
+	links         []lwLink
+	tagPage       int
+	linkPage      int
+	nextTagID     int64
+	postFail      bool
+	listFail      bool
+	searchError   string
+	searchCursors []int64
+	postBodies    []string
+	updates       []fakeLinkUpdate
 }
 
 type fakeLinkUpdate struct {
@@ -36,7 +40,7 @@ type fakeLinkUpdate struct {
 }
 
 func newFakeLinkwarden(tags []lwTag, links []lwLink) *fakeLinkwarden {
-	f := &fakeLinkwarden{tags: tags, links: links, tagPage: 2, nextTagID: 1000}
+	f := &fakeLinkwarden{tags: tags, links: links, tagPage: 2, linkPage: 50, nextTagID: 1000}
 	for _, tag := range tags {
 		if tag.ID >= f.nextTagID {
 			f.nextTagID = tag.ID + 1
@@ -114,7 +118,7 @@ func (f *fakeLinkwarden) handler(t *testing.T) http.HandlerFunc {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"response": created})
 
-		case r.URL.Path == "/api/v1/links" && r.Method == http.MethodGet:
+		case r.URL.Path == "/api/v1/search" && r.Method == http.MethodGet:
 			if f.listFail {
 				w.WriteHeader(http.StatusInternalServerError)
 				_, _ = io.WriteString(w, "boom")
@@ -123,20 +127,34 @@ func (f *fakeLinkwarden) handler(t *testing.T) http.HandlerFunc {
 			q := r.URL.Query()
 			tagID, _ := strconv.ParseInt(q.Get("tagId"), 10, 64)
 			cursor, _ := strconv.ParseInt(q.Get("cursor"), 10, 64)
-			page := make([]lwLink, 0, linkwardenPageSize)
-			for _, link := range f.links {
+			f.searchCursors = append(f.searchCursors, cursor)
+			if f.searchError != "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success": false, "message": f.searchError,
+				})
+				return
+			}
+			var matches []lwLink
+			for _, link := range f.sortedLinksNewestFirst() {
 				if tagID != 0 && !linkHasTagID(link, tagID) {
 					continue
 				}
-				if cursor != 0 && link.ID <= cursor {
+				if cursor != 0 && link.ID >= cursor {
 					continue
 				}
-				if len(page) == linkwardenPageSize {
-					break
-				}
-				page = append(page, link)
+				matches = append(matches, link)
 			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"response": page})
+			page := matches
+			var next *int64
+			if len(matches) > f.linkPage {
+				page = matches[:f.linkPage]
+				id := page[len(page)-1].ID
+				next = &id
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"success": true, "message": "Success",
+				"data": map[string]any{"links": page, "nextCursor": next},
+			})
 
 		case strings.HasPrefix(r.URL.Path, "/api/v1/links/") && r.Method == http.MethodPut:
 			id, err := strconv.ParseInt(strings.TrimPrefix(r.URL.Path, "/api/v1/links/"), 10, 64)
@@ -178,6 +196,19 @@ func (f *fakeLinkwarden) sortedTagsDesc() []lwTag {
 			out[j], out[j-1] = out[j-1], out[j]
 		}
 	}
+	return out
+}
+
+// sortedLinksNewestFirst mirrors the search endpoint, which returns newest
+// first no matter what sort was requested.
+func (f *fakeLinkwarden) sortedLinksNewestFirst() []lwLink {
+	out := append([]lwLink(nil), f.links...)
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].ID > out[j].ID
+	})
 	return out
 }
 
@@ -290,6 +321,84 @@ func TestLinkwardenListPagination(t *testing.T) {
 		if link.ID != int64(i+1) {
 			t.Fatalf("link %d has id %d, want oldest-first order", i, link.ID)
 		}
+	}
+}
+
+// TestLinkwardenSearchFollowsNextCursor drives three pages through nextCursor,
+// ending on a page that is still full but has no successor.
+func TestLinkwardenSearchFollowsNextCursor(t *testing.T) {
+	var links []lwLink
+	for i := int64(1); i <= 5; i++ {
+		links = append(links, linkFixture(i, fmt.Sprintf("https://example.org/%d", i), lwTag{ID: 7, Name: "kindle"}))
+	}
+	fake := newFakeLinkwarden([]lwTag{{ID: 7, Name: "kindle"}}, links)
+	fake.linkPage = 2
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	got, err := newLinkwardenClient(srv.URL, "tok").allLinks(context.Background(), 7)
+	if err != nil {
+		t.Fatalf("allLinks: %v", err)
+	}
+	if len(got) != 5 {
+		t.Fatalf("links = %d, want 5 across 3 pages", len(got))
+	}
+	for i, link := range got {
+		if link.ID != int64(i+1) {
+			t.Fatalf("link %d has id %d, want oldest-first order", i, link.ID)
+		}
+	}
+	if fmt.Sprint(fake.searchCursors) != "[0 4 2]" {
+		t.Fatalf("search cursors = %v, want 0, 4, 2 (each page's nextCursor)", fake.searchCursors)
+	}
+}
+
+// TestLinkwardenClientSideOldestFirst feeds the collector links whose ids and
+// creation times disagree and whose server order is newest-first, then checks
+// the cap selects the oldest by createdAt with id as tie-break.
+func TestLinkwardenClientSideOldestFirst(t *testing.T) {
+	hits := 0
+	articles := articleServer(t, &hits)
+	base := time.Date(2026, 11, 20, 9, 0, 0, 0, digestLocation)
+	mk := func(id int64, created time.Time) lwLink {
+		link := linkFixture(id, fmt.Sprintf("%s/article/%d", articles.URL, id), lwTag{ID: 7, Name: "kindle"})
+		link.CreatedAt = created
+		return link
+	}
+	links := []lwLink{
+		mk(1, base.Add(48*time.Hour)),
+		mk(2, base),
+		mk(3, base.Add(24*time.Hour)),
+		mk(4, base), // same time as link 2; the lower id must win
+	}
+	fake := newFakeLinkwarden([]lwTag{{ID: 7, Name: "kindle"}}, links)
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	cfg := lwConfig(srv.URL)
+	cfg.LinkwardenMax = 2
+	pending, failures := collectLinkwarden(context.Background(), cfg, &logger{buf: io.Discard}, nil)
+	if failures != 0 {
+		t.Fatalf("collect failures = %d", failures)
+	}
+	var got []int64
+	for _, link := range pending.Included {
+		got = append(got, link.ID)
+	}
+	if fmt.Sprint(got) != "[2 4]" {
+		t.Fatalf("included = %v, want [2 4], the oldest by createdAt then id", got)
+	}
+}
+
+func TestLinkwardenSearchErrorSurfaces(t *testing.T) {
+	fake := newFakeLinkwarden(nil, nil)
+	fake.searchError = "invalid cursor"
+	srv := httptest.NewServer(fake.handler(t))
+	defer srv.Close()
+
+	_, err := newLinkwardenClient(srv.URL, "tok").allLinks(context.Background(), 7)
+	if err == nil || !strings.Contains(err.Error(), "invalid cursor") {
+		t.Fatalf("error = %v, want the API message surfaced", err)
 	}
 }
 

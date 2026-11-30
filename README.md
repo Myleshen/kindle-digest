@@ -166,6 +166,8 @@ Email bodies are used as-is: links in them are never fetched or followed, and no
 
 Point `linkwarden_url` and `linkwarden_token` at your Linkwarden instance to read the links carrying the `linkwarden_tag` (default `kindle`) into the same digest. Each accepted link becomes one article under a single `Linkwarden` section, which merges alphabetically with the feed and email sections in Contents and the A–Z Index. The title is the link name (or the URL hostname when it is empty) and the byline uses the link description.
 
+Links are listed with `GET /api/v1/search` (`tagId` plus `nextCursor` paging until the cursor is null) and ordered client-side oldest first, by creation time then id, because that endpoint ignores the sort parameter.
+
 Per run, oldest link first:
 
 - **Readable:** the page is fetched with a desktop user agent and read as an article. At least 800 characters of extracted text makes it an article. Images are downloaded and compressed like any other article's.
