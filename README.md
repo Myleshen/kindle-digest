@@ -8,7 +8,7 @@ A single-binary Go CLI that turns a [Miniflux](https://miniflux.app) newsreader'
 - Strips scripts, styles, iframes, forms, navs, buttons, SVG and embedded media — `video`, `audio`, `object`, `embed`, `canvas`, `frame`, `frameset`, `applet` — from article HTML, subtrees included. Images, `picture` and `figure` are kept.
 - Downloads article images, flattens transparency onto white, converts WebP to JPEG, resizes to at most 800px wide at JPEG quality 75, with a per-article image budget.
 - Builds EPUB3 volumes with a generated cover, e-ink-friendly CSS and one section per article.
-- Groups the daily digest by feed: sections are alphabetical by feed title (case-insensitive), articles are newest first, and each feed opens on a separator page with its title, article count and publication dates.
+- Groups the daily digest by feed: sections are alphabetical by feed title (case-insensitive), articles are newest first, and each feed opens on a separator page with its title, article count, publication dates and a tappable link to each of that source's articles in reading order.
 - Adds a hand-built Contents page per part linking to those feed sections, plus an A–Z Index of every article in the part (`#` for titles starting with a digit, symbol or non-ASCII letter). Collection exports get the Index only.
 - Greedy-packs articles into parts, backing off to the last feed boundary instead of splitting a feed when the shortened part stays at least half full, then merges adjacent parts whose real built sizes fit the cap.
 - Emails each part to your `@kindle.com` address, one message per part, or runs generate-only when mail settings are absent.

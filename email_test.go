@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -388,6 +389,49 @@ func TestRunDigestPerSourceFailureStillBuilds(t *testing.T) {
 	contents := readZipFile(t, z["EPUB/xhtml/contents.xhtml"])
 	if !strings.Contains(contents, "Good — 1 article") || !strings.Contains(contents, "RSS Feed — 1 article") {
 		t.Errorf("contents page = %s, want both RSS and email sections", contents)
+	}
+}
+
+func TestRunDigestEmailSeparatorListsArticles(t *testing.T) {
+	srv, published := newDigestRSSServer(t)
+	f := &fakeMailbox{
+		folders: map[string][]mailCandidate{
+			"TLDR": {candidate(1, "tldr@example.org", "", "Email one", "m1", published)},
+		},
+		bodies: map[string]map[imap.UID][]byte{"TLDR": {1: htmlMessage("<p>email body</p>")}},
+	}
+	withFakeMailbox(t, f)
+
+	cfg := &Config{
+		MinifluxURL: srv.URL, MinifluxAPIKey: "secret", OutputDir: t.TempDir(), MaxPartBytes: defaultMaxPartBytes,
+		MaxEmailsTotal: 5,
+		EmailSources:   []EmailSource{{Name: "TLDR AI", Folder: "TLDR", From: "tldr@example.org", MaxPerDay: 1}},
+	}
+	if _, err := runDigest(cfg, &logger{}, time.Now(), options{}); err != nil {
+		t.Fatalf("runDigest: %v", err)
+	}
+	files, _ := filepath.Glob(filepath.Join(cfg.OutputDir, "*", "*.epub"))
+	if len(files) != 1 {
+		t.Fatalf("epub files = %v, want one", files)
+	}
+	z := zipEntries(t, files[0])
+
+	var separator string
+	for name := range z {
+		if strings.HasPrefix(name, "EPUB/xhtml/feed") &&
+			strings.Contains(readZipFile(t, z[name]), "<h1>TLDR AI</h1>") {
+			separator = name
+		}
+	}
+	if separator == "" {
+		t.Fatal("no separator page for the email source")
+	}
+	links := separatorLinks(t, readZipFile(t, z[separator]))
+	if len(links) != 1 || links[0].title != "Email one" {
+		t.Fatalf("email separator links = %+v, want one link to %q", links, "Email one")
+	}
+	if _, ok := z[path.Join("EPUB/xhtml", links[0].href)]; !ok {
+		t.Errorf("email separator link %q does not resolve inside the EPUB", links[0].href)
 	}
 }
 

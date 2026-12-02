@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"context"
 	"fmt"
+	"html"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -154,6 +155,103 @@ func TestBuildDigestEPUBLayout(t *testing.T) {
 		if _, ok := files[name]; !ok {
 			t.Errorf("%s missing from zip", name)
 		}
+	}
+}
+
+// separatorLinks returns the article links on a separator page, in order.
+func separatorLinks(t *testing.T, body string) []struct{ href, title string } {
+	t.Helper()
+	re := regexp.MustCompile(`<li><a href="([^"]+)">([^<]*)</a></li>`)
+	var out []struct{ href, title string }
+	for _, m := range re.FindAllStringSubmatch(body, -1) {
+		out = append(out, struct{ href, title string }{m[1], m[2]})
+	}
+	return out
+}
+
+func TestSeparatorListsSourceArticles(t *testing.T) {
+	base := time.Date(2026, 11, 20, 9, 0, 0, 0, digestLocation)
+	entries := []*preparedEntry{
+		{Title: "Alpha newer", FeedTitle: "Alpha Feed", Published: base.Add(2 * time.Hour), htmlBody: "<p>a</p>"},
+		{Title: "Alpha older", FeedTitle: "Alpha Feed", Published: base, htmlBody: "<p>b</p>"},
+		{Title: "Beta only", FeedTitle: "Beta Feed", Published: base, htmlBody: "<p>c</p>"},
+	}
+	dst := filepath.Join(t.TempDir(), "digest.epub")
+	if _, err := buildDigestEPUB(context.Background(), entries, "Daily Digest - 21 Nov 2026", "21 Nov 2026", dst); err != nil {
+		t.Fatalf("buildDigestEPUB: %v", err)
+	}
+	files := zipEntries(t, dst)
+
+	want := map[string][]string{
+		"EPUB/xhtml/feed0001.xhtml": {"Alpha newer", "Alpha older"},
+		"EPUB/xhtml/feed0002.xhtml": {"Beta only"},
+	}
+	for name, titles := range want {
+		f, ok := files[name]
+		if !ok {
+			t.Fatalf("%s missing", name)
+		}
+		links := separatorLinks(t, readZipFile(t, f))
+		if len(links) != len(titles) {
+			t.Fatalf("%s has %d article links, want %d", name, len(links), len(titles))
+		}
+		for i, link := range links {
+			if link.title != titles[i] {
+				t.Errorf("%s link %d = %q, want %q", name, i+1, link.title, titles[i])
+			}
+			target := path.Join("EPUB/xhtml", link.href)
+			art, ok := files[target]
+			if !ok {
+				t.Errorf("%s link %q does not resolve to a file in the EPUB", name, link.href)
+				continue
+			}
+			// The link text is the article's h1 text, and the href is that article.
+			if h1 := "<h1>" + link.title + "</h1>"; !strings.Contains(readZipFile(t, art), h1) {
+				t.Errorf("%s link %q points at %s, whose h1 is not %q", name, link.title, target, h1)
+			}
+		}
+	}
+
+	total := 0
+	for name := range files {
+		if strings.HasPrefix(name, "EPUB/xhtml/feed") && strings.HasSuffix(name, ".xhtml") {
+			total += len(separatorLinks(t, readZipFile(t, files[name])))
+		}
+	}
+	if total != len(entries) {
+		t.Errorf("article links across separators = %d, want %d", total, len(entries))
+	}
+}
+
+func TestSeparatorEscapesTitles(t *testing.T) {
+	title := `R&D <script>"quoted"</script> & more`
+	entries := []*preparedEntry{
+		{Title: title, FeedTitle: "A & B <feed>", Published: time.Date(2026, 11, 20, 9, 0, 0, 0, digestLocation), htmlBody: "<p>x</p>"},
+	}
+	dst := filepath.Join(t.TempDir(), "digest.epub")
+	if _, err := buildDigestEPUB(context.Background(), entries, "Daily Digest - 21 Nov 2026", "21 Nov 2026", dst); err != nil {
+		t.Fatalf("buildDigestEPUB: %v", err)
+	}
+	files := zipEntries(t, dst)
+	body := readZipFile(t, files["EPUB/xhtml/feed0001.xhtml"])
+
+	if strings.Contains(body, "<script>") {
+		t.Errorf("separator contains an unescaped <script> tag:\n%s", body)
+	}
+	links := separatorLinks(t, body)
+	if len(links) != 1 {
+		t.Fatalf("separator article links = %d, want 1:\n%s", len(links), body)
+	}
+	// The list text is the escaped title, matching the article's escaped h1.
+	if want := html.EscapeString(title); links[0].title != want {
+		t.Errorf("separator link text = %q, want %q", links[0].title, want)
+	}
+	if !strings.Contains(readZipFile(t, files[path.Join("EPUB/xhtml", links[0].href)]),
+		"<h1>"+html.EscapeString(title)+"</h1>") {
+		t.Error("article h1 does not carry the escaped title")
+	}
+	if !strings.Contains(body, "<h1>"+html.EscapeString("A & B <feed>")+"</h1>") {
+		t.Errorf("separator heading is not escaped:\n%s", body)
 	}
 }
 

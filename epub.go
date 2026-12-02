@@ -109,7 +109,7 @@ func buildBook(ctx context.Context, entries []*preparedEntry, title, dateLabel, 
 	for i, g := range groups {
 		if grouped {
 			separator := fmt.Sprintf("feed%04d.xhtml", i+1)
-			if _, err := book.AddSection(separatorHTML(g), g.Title, separator, cssHref); err != nil {
+			if _, err := book.AddSection(separatorHTML(g, refs[next:next+len(g.Entries)]), g.Title, separator, cssHref); err != nil {
 				return 0, fmt.Errorf("adding feed separator %d: %w", i+1, err)
 			}
 		}
@@ -257,9 +257,10 @@ func indexHeading(title string) string {
 	}
 }
 
-// separatorHTML opens a feed's section: its title and the article count plus
-// the publication date span. Kept ASCII-only.
-func separatorHTML(g feedGroup) string {
+// separatorHTML opens a feed's section: its title, the article count plus the
+// publication date span, then that source's articles as a linked list in
+// reading order. Kept ASCII-only.
+func separatorHTML(g feedGroup, refs []articleRef) string {
 	oldest, newest := g.Entries[0].Published, g.Entries[0].Published
 	for _, e := range g.Entries[1:] {
 		if e.Published.Before(oldest) {
@@ -270,8 +271,14 @@ func separatorHTML(g feedGroup) string {
 		}
 	}
 	span := oldest.In(digestLocation).Format("2 Jan 2006") + " - " + newest.In(digestLocation).Format("2 Jan 2006")
-	return fmt.Sprintf("<h1>%s</h1>\n<p class=\"meta\">%s, %s</p>",
+	var b strings.Builder
+	fmt.Fprintf(&b, "<h1>%s</h1>\n<p class=\"meta\">%s, %s</p>\n<ol>\n",
 		html.EscapeString(g.Title), articleCount(len(g.Entries)), span)
+	for _, r := range refs {
+		fmt.Fprintf(&b, "<li><a href=\"%s\">%s</a></li>\n", r.filename, html.EscapeString(entryTitle(r.entry)))
+	}
+	b.WriteString("</ol>")
+	return b.String()
 }
 
 func articleCount(n int) string {
