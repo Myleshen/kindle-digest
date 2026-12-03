@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"image"
 	"io"
@@ -242,11 +243,18 @@ func TestSanitizeDropsEmbeddedMedia(t *testing.T) {
 			present: []string{"keep this", "<p>"},
 		},
 		{
-			name:  "picture with source and img is kept",
-			input: `<figure><picture><source srcset="https://example.org/p.webp" type="image/webp"><img src="https://example.org/p.png" alt="pic"></picture><figcaption>caption</figcaption></figure>`,
+			name:   "picture keeps its img but drops the source",
+			input:  `<figure><picture><source srcset="https://example.org/p.webp" type="image/webp"><img src="https://example.org/p.png" alt="pic"></picture><figcaption>caption</figcaption></figure>`,
+			absent: []string{"<source", "p.webp", "srcset"},
 			present: []string{
-				"<figure", "<picture", "<source", "p.webp", "<img", "p.png", "<figcaption", "caption",
+				"<figure", "<picture", "<img", "p.png", "<figcaption", "caption",
 			},
+		},
+		{
+			name:    "malformed and invalid attributes are removed",
+			input:   `<p>text</p><img onerror="this.style.display='none'" src="https://example.org/x.png" alt="pic" ,="" width="600" srcset="https://example.org/x2.png 2x"><table cellpadding="0" cellspacing="0" border="3"><tr><td align="left" bgcolor="#fff" width="10">cell</td></tr></table>`,
+			absent:  []string{`,=""`, "onerror", "srcset", "cellpadding", "cellspacing", `border="3"`, "align=", "bgcolor", `width="10"`},
+			present: []string{"<p>", "text", "<img", `src="https://example.org/x.png"`, `alt="pic"`, "<table", "<tr", "<td", "cell"},
 		},
 		{
 			name:    "video inside a paragraph leaves the paragraph and text intact",
@@ -268,6 +276,9 @@ func TestSanitizeDropsEmbeddedMedia(t *testing.T) {
 				if !strings.Contains(body, want) {
 					t.Errorf("output is missing %q:\n%s", want, body)
 				}
+			}
+			if err := xml.Unmarshal([]byte("<root>"+body+"</root>"), new(any)); err != nil {
+				t.Errorf("output is not well-formed XML: %v\n%s", err, body)
 			}
 		})
 	}
