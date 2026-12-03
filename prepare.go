@@ -46,6 +46,24 @@ var dropElements = map[string]bool{
 	"frame":    true,
 	"frameset": true,
 	"applet":   true,
+	"source":   true,
+}
+
+// dropAttrs are presentational or site-specific attributes that are invalid
+// in EPUB XHTML. srcset/sizes are dropped because the referenced URLs would
+// point outside the EPUB.
+var dropAttrs = map[string]bool{
+	"srcset":                 true,
+	"sizes":                  true,
+	"align":                  true,
+	"valign":                 true,
+	"bgcolor":                true,
+	"cellpadding":            true,
+	"cellspacing":            true,
+	"border":                 true,
+	"url-id":                 true,
+	"fs-socialshare-element": true,
+	"fs-readtime-element":    true,
 }
 
 type preparedImage struct {
@@ -378,10 +396,56 @@ func stripElements(n *html.Node) {
 		if c.Type == html.ElementNode && dropElements[c.Data] {
 			n.RemoveChild(c)
 		} else {
+			if c.Type == html.ElementNode {
+				sanitizeAttributes(c)
+			}
 			stripElements(c)
 		}
 		c = next
 	}
+}
+
+// sanitizeAttributes drops attributes that would make the XHTML invalid:
+// event handlers, legacy table layout attributes and any name the HTML parser
+// produced from malformed markup (for example the stray comma in
+// freecodecamp's feature image).
+func sanitizeAttributes(n *html.Node) {
+	kept := n.Attr[:0]
+	for _, a := range n.Attr {
+		key := strings.ToLower(a.Key)
+		if strings.HasPrefix(key, "on") || !validXMLName(a.Key) || dropAttrs[key] {
+			continue
+		}
+		if key == "width" || key == "height" {
+			switch n.Data {
+			case "table", "thead", "tbody", "tfoot", "tr", "td", "th":
+				continue
+			}
+		}
+		kept = append(kept, a)
+	}
+	n.Attr = kept
+}
+
+// validXMLName reports whether s is a legal XML attribute name. Source pages
+// can contain malformed attributes such as `,=""` which x/net/html keeps as
+// an attribute named ","; rendering that produces invalid XHTML.
+func validXMLName(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if r >= 0x80 {
+			continue
+		}
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r == '_', r == ':':
+		case i > 0 && (r >= '0' && r <= '9' || r == '-' || r == '.'):
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func collectImages(n *html.Node) []*html.Node {
