@@ -100,10 +100,17 @@ func digestBody(parts []*part, subject string) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s\n\n", subject)
-	fmt.Fprintf(&b, "%d entries in %d %s.\n\n", totalEntries, len(parts), plural(len(parts), "part", "parts"))
+	if totalEntries > 0 {
+		fmt.Fprintf(&b, "%d entries in %d %s.\n\n", totalEntries, len(parts), plural(len(parts), "part", "parts"))
+	}
 	for i, pt := range parts {
-		fmt.Fprintf(&b, "Part %d: %s (%d %s)\n",
-			i+1, filepath.Base(pt.path), len(pt.entries), plural(len(pt.entries), "entry", "entries"))
+		if n := len(pt.entries); n > 0 {
+			fmt.Fprintf(&b, "Part %d: %s (%d %s)\n",
+				i+1, filepath.Base(pt.path), n, plural(n, "entry", "entries"))
+		} else {
+			// Sending a previously packed part has no entry list in memory.
+			fmt.Fprintf(&b, "Part %d: %s (%s)\n", i+1, filepath.Base(pt.path), fmtBytes(pt.size))
+		}
 	}
 	return b.String()
 }

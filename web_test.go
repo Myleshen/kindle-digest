@@ -276,18 +276,148 @@ func TestWebRunsCappedAtFive(t *testing.T) {
 	}
 }
 
-func TestWebNoFileRoute(t *testing.T) {
+func TestWebURLRun(t *testing.T) {
+	a, srv := newTestWebApp(t)
+	client := newWebClient(t)
+	login(t, client, srv)
+
+	var got options
+	a.runFn = func(o options) (*runResult, error) {
+		got = o
+		return &runResult{Entries: 2, Mode: "generate-only"}, nil
+	}
+	resp, _ := postRunJSON(t, client, srv, url.Values{
+		"mode":      {"urls"},
+		"urls":      {"https://a.example/one\nhttps://b.example/two\n"},
+		"url_title": {"Reading"},
+	})
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("URL run status = %d, want 202", resp.StatusCode)
+	}
+	waitIdle(t, a)
+	if len(got.urls) != 2 || got.urls[0] != "https://a.example/one" || got.urls[1] != "https://b.example/two" {
+		t.Errorf("urls = %v", got.urls)
+	}
+	if got.urlTitle != "Reading" {
+		t.Errorf("urlTitle = %q, want Reading", got.urlTitle)
+	}
+	if got.send {
+		t.Error("send should be off when the checkbox is unchecked")
+	}
+}
+
+func TestWebURLRunNeedsURLs(t *testing.T) {
 	_, srv := newTestWebApp(t)
 	client := newWebClient(t)
 	login(t, client, srv)
 
-	resp, err := client.Get(srv.URL + "/files/2026-11-27/digest.epub")
+	resp, body := postRunJSON(t, client, srv, url.Values{"mode": {"urls"}, "urls": {"  \n "}})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty URL run status = %d, want 400", resp.StatusCode)
+	}
+	if msg, _ := body["error"].(string); !strings.Contains(msg, "URL") {
+		t.Errorf("error = %q", msg)
+	}
+}
+
+func TestWebDownloadFile(t *testing.T) {
+	a, srv := newTestWebApp(t)
+	dir := filepath.Join(a.cfg.OutputDir, "2026-12-13")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	name := "Book - 13 Dec 2026 1455, Part 1.epub"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("epub-bytes"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	client := newWebClient(t)
+	login(t, client, srv)
+	resp, err := client.Get(srv.URL + "/files/" + url.PathEscape(name))
 	if err != nil {
 		t.Fatalf("GET file: %v", err)
 	}
+	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Errorf("file route = %d, want 404 (no download endpoint)", resp.StatusCode)
+	if resp.StatusCode != http.StatusOK || string(body) != "epub-bytes" {
+		t.Errorf("download = %d %q", resp.StatusCode, body)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/epub+zip" {
+		t.Errorf("content type = %q", ct)
+	}
+
+	missing, err := client.Get(srv.URL + "/files/not-here.epub")
+	if err != nil {
+		t.Fatalf("GET missing: %v", err)
+	}
+	_ = missing.Body.Close()
+	if missing.StatusCode != http.StatusNotFound {
+		t.Errorf("missing file = %d, want 404", missing.StatusCode)
+	}
+
+	anon := &http.Client{Timeout: 5 * time.Second}
+	unauth, err := anon.Get(srv.URL + "/files/" + url.PathEscape(name))
+	if err != nil {
+		t.Fatalf("anonymous GET: %v", err)
+	}
+	loginBody, _ := io.ReadAll(unauth.Body)
+	_ = unauth.Body.Close()
+	if !strings.Contains(string(loginBody), "Sign in") {
+		t.Error("anonymous GET did not serve the login page")
+	}
+}
+
+func TestWebSendFile(t *testing.T) {
+	a, srv := newTestWebApp(t)
+	a.cfg.KindleEmail = "kindle@example.com"
+	a.cfg.SMTPHost, a.cfg.SMTPPort = "smtp.example.com", 587
+	a.cfg.SMTPUsername, a.cfg.SMTPPassword, a.cfg.SMTPFrom = "u", "p", "from@example.com"
+
+	dir := filepath.Join(a.cfg.OutputDir, "2026-12-13")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	name := "Book - 13 Dec 2026 1455, Part 1.epub"
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte("epub-bytes"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	old := sendMailer
+	defer func() { sendMailer = old }()
+	var sentPath, sentSubject string
+	sendMailer = func(_ *mailer, _ context.Context, parts []*part, subject string) error {
+		sentPath, sentSubject = parts[0].path, subject
+		return nil
+	}
+
+	client := newWebClient(t)
+	login(t, client, srv)
+	resp, err := client.PostForm(srv.URL+"/send-file", url.Values{"file": {name}})
+	if err != nil {
+		t.Fatalf("POST /send-file: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "Sent") {
+		t.Errorf("send file response = %d", resp.StatusCode)
+	}
+	if sentPath != path {
+		t.Errorf("sent path = %q, want %q", sentPath, path)
+	}
+	if sentSubject != "Book - 13 Dec 2026 1455" {
+		t.Errorf("subject = %q", sentSubject)
+	}
+}
+
+func TestFindOutputFileRejectsTraversal(t *testing.T) {
+	dir := t.TempDir()
+	if _, ok := findOutputFile(dir, "../secret.epub"); ok {
+		t.Error("accepted a traversal name")
+	}
+	if _, ok := findOutputFile(dir, "notes.txt"); ok {
+		t.Error("accepted a non-EPUB name")
 	}
 }
 

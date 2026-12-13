@@ -28,12 +28,13 @@ header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;justify-con
 .stack{display:grid;gap:16px}
 .btn{min-height:44px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:12px 16px;border-radius:8px;border:1px solid var(--control);background:transparent;color:var(--text);font:inherit;font-weight:650;cursor:pointer;text-decoration:none}
 .btn.primary{background:var(--accent);border-color:var(--accent);color:var(--ink)}
-.btn:focus-visible,input:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.btn:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .btn[disabled]{opacity:.6;cursor:progress}
 .btn.done[disabled]{opacity:1;color:var(--muted);border-color:var(--border);cursor:default}
 .field{display:grid;gap:6px}
 label{font-weight:650;font-size:.9rem}
-input,select{min-height:44px;width:100%;background:#0e1217;color:var(--text);border:1px solid var(--control);border-radius:8px;padding:8px 12px;font:inherit}
+input,select,textarea{min-height:44px;width:100%;background:#0e1217;color:var(--text);border:1px solid var(--control);border-radius:8px;padding:8px 12px;font:inherit}
+textarea{min-height:96px;resize:vertical}
 input[type=checkbox]{min-height:auto;width:20px;height:20px;accent-color:var(--accent)}
 .row{display:grid;gap:16px;grid-template-columns:1fr 1fr}
 @media(max-width:480px){.row{grid-template-columns:1fr}}
@@ -127,6 +128,21 @@ dd{margin:2px 0 0;font-size:1.1rem}
 </section>
 </div>
 
+<section class="card" style="margin-top:24px">
+<h2>From links</h2>
+<form method="post" action="/run" data-run class="stack">
+<input type="hidden" name="mode" value="urls">
+<div class="field"><label for="urls">URLs</label>
+<textarea id="urls" name="urls" rows="4" placeholder="https://example.com/article">{{.Form.URLs}}</textarea>
+<span class="hint">One per line, up to 50. The article is fetched and stored in the EPUB, not linked.</span>
+{{with index .Form.Errors "urls"}}<p class="field-error">{{.}}</p>{{end}}</div>
+<div class="field"><label for="url_title">Book title</label>
+<input id="url_title" name="url_title" value="{{.Form.URLTitle}}" placeholder="Web Articles"></div>
+<label class="check"><input type="checkbox" name="send" value="1"{{if .Form.Send}} checked{{end}}> Send to Kindle</label>
+<button class="btn" type="submit">Generate</button>
+</form>
+</section>
+
 {{if .Backlog}}<section class="card" id="backlog" style="margin-top:24px">
 <h2>Older unread</h2>
 {{if .Backlog.Error}}<p class="banner" role="alert">{{.Backlog.Error}}</p>{{else}}
@@ -168,6 +184,11 @@ dd{margin:2px 0 0;font-size:1.1rem}
 <input type="hidden" name="part" value="{{.Index}}">
 {{if .Full}}<button class="btn small done" type="submit" disabled>✓ Marked</button>{{else}}<button class="btn small" type="submit">Mark read</button>{{end}}
 </form>{{else}}<span class="muted">No Miniflux entries</span>{{end}}
+<a class="btn small" href="/files/{{pathescape .File}}">Download</a>
+{{if $.CanSend}}<form method="post" action="/send-file">
+<input type="hidden" name="file" value="{{.File}}">
+<button class="btn small" type="submit">Send</button>
+</form>{{end}}
 </li>{{end}}
 </ul>
 </li>{{end}}
