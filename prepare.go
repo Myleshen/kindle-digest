@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,10 @@ var dropElements = map[string]bool{
 	"frameset": true,
 	"applet":   true,
 	"source":   true,
+	// Obsolete or non-HTML elements that EPUB XHTML rejects; <math> would
+	// also require an OPF property the EPUB writer does not set.
+	"resource": true,
+	"math":     true,
 }
 
 // dropAttrs are presentational or site-specific attributes that are invalid
@@ -180,6 +185,7 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 	}
 
 	stripElements(body)
+	sanitizeNesting(body)
 	imgNodes := collectImages(body)
 	referer := entry.Referer
 	if referer == "" {
@@ -411,6 +417,56 @@ func stripElements(n *html.Node) {
 	}
 }
 
+// inlineParents are elements whose content model is phrasing-only, so a block
+// element inside them would make the XHTML invalid.
+var inlineParents = map[string]bool{
+	"a": true, "p": true, "span": true, "strong": true, "em": true, "b": true,
+	"i": true, "code": true, "small": true, "sup": true, "sub": true,
+	"summary": true, "label": true, "cite": true, "q": true,
+	"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+}
+
+// blockElements are elements that cannot appear inside phrasing content.
+var blockElements = map[string]bool{
+	"div": true, "figure": true, "figcaption": true, "section": true,
+	"article": true, "header": true, "footer": true, "aside": true,
+	"blockquote": true, "ul": true, "ol": true, "dl": true, "table": true,
+	"pre": true, "p": true,
+}
+
+// sanitizeNesting removes invalid block-in-inline nesting and unwraps the
+// obsolete <center>. Unwrapping keeps the children instead of dropping them.
+func sanitizeNesting(n *html.Node) {
+	for c := n.FirstChild; c != nil; {
+		next := c.NextSibling
+		sanitizeNesting(c)
+		if c.Type == html.ElementNode {
+			switch {
+			case c.Data == "center":
+				unwrapNode(c)
+			case blockElements[c.Data] && n.Type == html.ElementNode && inlineParents[n.Data]:
+				unwrapNode(c)
+			}
+		}
+		c = next
+	}
+}
+
+// unwrapNode replaces n with its children.
+func unwrapNode(n *html.Node) {
+	parent := n.Parent
+	if parent == nil {
+		return
+	}
+	for c := n.FirstChild; c != nil; {
+		next := c.NextSibling
+		n.RemoveChild(c)
+		parent.InsertBefore(c, n)
+		c = next
+	}
+	parent.RemoveChild(n)
+}
+
 // sanitizeAttributes drops attributes that would make the XHTML invalid:
 // event handlers, legacy table layout attributes and any name the HTML parser
 // produced from malformed markup (for example the stray comma in
@@ -424,12 +480,16 @@ func sanitizeAttributes(n *html.Node) {
 		}
 		// Framework-only attributes (htmx, Alpine, Vue, data-*) are valid XML
 		// names but not valid EPUB XHTML attributes.
-		if hasAnyPrefix(key, "hx-", "data-", "x-", "v-", ":") {
+		if hasAnyPrefix(key, "hx-", "data-", "aria-", "x-", "v-", ":") {
 			continue
 		}
 		if key == "width" || key == "height" {
 			switch n.Data {
 			case "table", "thead", "tbody", "tfoot", "tr", "td", "th":
+				continue
+			}
+			// Some publishers emit CSS lengths such as height="1.5em".
+			if _, err := strconv.Atoi(strings.TrimSpace(a.Val)); err != nil {
 				continue
 			}
 		}
