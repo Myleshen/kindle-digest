@@ -104,14 +104,20 @@ func (e *preparedEntry) Estimate() int {
 
 // imageDownloader fetches images with a global in-flight cap.
 type imageDownloader struct {
-	hc  *http.Client
-	sem chan struct{}
+	hc    *http.Client
+	sem   chan struct{}
+	width int
 }
 
 func newImageDownloader() *imageDownloader {
+	return newImageDownloaderWidth(maxImageWidth)
+}
+
+func newImageDownloaderWidth(width int) *imageDownloader {
 	return &imageDownloader{
-		hc:  &http.Client{Timeout: imageTimeout},
-		sem: make(chan struct{}, maxConcurrentImages),
+		hc:    &http.Client{Timeout: imageTimeout},
+		sem:   make(chan struct{}, maxConcurrentImages),
+		width: width,
 	}
 }
 
@@ -129,7 +135,7 @@ func (d *imageDownloader) get(ctx context.Context, src, referer string) ([]byte,
 	if err != nil {
 		return nil, err
 	}
-	return processImage(raw)
+	return processImageWidth(raw, d.width)
 }
 
 func (d *imageDownloader) fetch(ctx context.Context, src, referer string) ([]byte, error) {
@@ -416,6 +422,11 @@ func sanitizeAttributes(n *html.Node) {
 		if strings.HasPrefix(key, "on") || !validXMLName(a.Key) || dropAttrs[key] {
 			continue
 		}
+		// Framework-only attributes (htmx, Alpine, Vue, data-*) are valid XML
+		// names but not valid EPUB XHTML attributes.
+		if hasAnyPrefix(key, "hx-", "data-", "x-", "v-", ":") {
+			continue
+		}
 		if key == "width" || key == "height" {
 			switch n.Data {
 			case "table", "thead", "tbody", "tfoot", "tr", "td", "th":
@@ -425,6 +436,16 @@ func sanitizeAttributes(n *html.Node) {
 		kept = append(kept, a)
 	}
 	n.Attr = kept
+}
+
+// hasAnyPrefix reports whether s starts with any of the given prefixes.
+func hasAnyPrefix(s string, prefixes ...string) bool {
+	for _, p := range prefixes {
+		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // validXMLName reports whether s is a legal XML attribute name. Source pages

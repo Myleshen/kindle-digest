@@ -40,6 +40,8 @@ type options struct {
 	untilTime    time.Time
 	lwSweep      bool
 	lwSweepApply bool
+	urls         []string
+	urlTitle     string
 }
 
 func main() {
@@ -54,6 +56,12 @@ func main() {
 	until := flag.String("until", "", "window end, exclusive; same formats as -since (default now)")
 	lwSweep := flag.Bool("linkwarden-sweep", false, "classify every Linkwarden link (dry run, no tag changes), then exit")
 	lwSweepApply := flag.Bool("linkwarden-sweep-apply", false, "apply the Linkwarden sweep classification as tags, then exit")
+	var urls []string
+	flag.Func("url", "add a web page to a URL collection (repeatable; requires -send to email)", func(s string) error {
+		urls = append(urls, s)
+		return nil
+	})
+	title := flag.String("title", "", "book title for a URL collection (default \"Web Articles\")")
 	flag.Parse()
 
 	opts := options{
@@ -67,6 +75,8 @@ func main() {
 		until:        *until,
 		lwSweep:      *lwSweep,
 		lwSweepApply: *lwSweepApply,
+		urls:         urls,
+		urlTitle:     *title,
 	}
 	if err := run(*configPath, opts); err != nil {
 		fmt.Fprintf(os.Stderr, "kindle-digest: %v\n", err)
@@ -92,8 +102,8 @@ func run(configPath string, opts options) error {
 	if !opts.untilTime.IsZero() && opts.untilTime.Before(opts.sinceTime) {
 		return fmt.Errorf("-until %s is before -since %s", opts.until, opts.since)
 	}
-	if opts.send && opts.feed == "" && opts.since == "" {
-		return fmt.Errorf("-send requires -feed or -since (daily mode sends automatically from the config)")
+	if opts.send && opts.feed == "" && opts.since == "" && len(opts.urls) == 0 {
+		return fmt.Errorf("-send requires -feed, -since or -url (daily mode sends automatically from the config)")
 	}
 	if opts.lwSweep && opts.lwSweepApply {
 		return fmt.Errorf("-linkwarden-sweep and -linkwarden-sweep-apply are mutually exclusive; the apply flag runs the sweep too")
@@ -147,6 +157,8 @@ func run(configPath string, opts options) error {
 			return fmt.Errorf("linkwarden_url and linkwarden_token are required for the Linkwarden sweep")
 		}
 		return runLinkwardenSweep(cfg, log, opts.lwSweepApply)
+	case len(opts.urls) > 0:
+		result, err = runURLs(cfg, log, started, opts)
 	case opts.feed != "":
 		result, err = runCollection(cfg, log, started, opts)
 	default:

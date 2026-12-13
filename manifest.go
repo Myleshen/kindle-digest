@@ -26,6 +26,7 @@ const (
 	kindDaily      = "daily"
 	kindCollection = "collection"
 	kindWindowed   = "windowed"
+	kindURLs       = "urls"
 	kindBackfill   = "backfill"
 )
 

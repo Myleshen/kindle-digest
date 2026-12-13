@@ -43,31 +43,38 @@ func newArticleClient() *http.Client { return &http.Client{Timeout: articleTimeo
 // fragment plus the number of characters of text it holds. A transient failure
 // is retried once; a permanent one is returned immediately.
 func fetchArticle(ctx context.Context, hc *http.Client, rawURL string) (string, int, error) {
+	content, _, chars, err := fetchArticleTitle(ctx, hc, rawURL)
+	return content, chars, err
+}
+
+// fetchArticleTitle is fetchArticle plus the page's own title, which URL
+// collections use because a fragment's first heading is often a section.
+func fetchArticleTitle(ctx context.Context, hc *http.Client, rawURL string) (string, string, int, error) {
 	var last error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return "", 0, ctx.Err()
+				return "", "", 0, ctx.Err()
 			case <-time.After(time.Second):
 			}
 		}
-		content, chars, err := getArticle(ctx, hc, rawURL)
+		content, title, chars, err := getArticle(ctx, hc, rawURL)
 		if err == nil {
-			return content, chars, nil
+			return content, title, chars, nil
 		}
 		last = err
 		if !isTransient(err) {
 			break
 		}
 	}
-	return "", 0, last
+	return "", "", 0, last
 }
 
-func getArticle(ctx context.Context, hc *http.Client, rawURL string) (string, int, error) {
+func getArticle(ctx context.Context, hc *http.Client, rawURL string) (string, string, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return "", 0, fmt.Errorf("fetching %s: %w", rawURL, err)
+		return "", "", 0, fmt.Errorf("fetching %s: %w", rawURL, err)
 	}
 	req.Header.Set("User-Agent", chromeUserAgent)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml")
@@ -75,7 +82,7 @@ func getArticle(ctx context.Context, hc *http.Client, rawURL string) (string, in
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return "", 0, &transientError{fmt.Errorf("fetching %s: %w", rawURL, err)}
+		return "", "", 0, &transientError{fmt.Errorf("fetching %s: %w", rawURL, err)}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -83,21 +90,21 @@ func getArticle(ctx context.Context, hc *http.Client, rawURL string) (string, in
 		err := fmt.Errorf("fetching %s: server returned %d", rawURL, resp.StatusCode)
 		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests ||
 			resp.StatusCode == http.StatusRequestTimeout {
-			return "", 0, &transientError{err}
+			return "", "", 0, &transientError{err}
 		}
-		return "", 0, err
+		return "", "", 0, err
 	}
 
 	contentType := resp.Header.Get("Content-Type")
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	if mediaType != "" && mediaType != "text/html" && mediaType != "application/xhtml+xml" &&
 		mediaType != "text/plain" {
-		return "", 0, fmt.Errorf("fetching %s: unsupported content type %q", rawURL, mediaType)
+		return "", "", 0, fmt.Errorf("fetching %s: unsupported content type %q", rawURL, mediaType)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxArticleBytes))
 	if err != nil {
-		return "", 0, &transientError{fmt.Errorf("reading %s: %w", rawURL, err)}
+		return "", "", 0, &transientError{fmt.Errorf("reading %s: %w", rawURL, err)}
 	}
 	if !isUTF8MediaType(contentType) {
 		if decoded, err := charset.NewReader(bytes.NewReader(raw), contentType); err == nil {
@@ -108,9 +115,9 @@ func getArticle(ctx context.Context, hc *http.Client, rawURL string) (string, in
 	}
 	if mediaType == "text/plain" {
 		text := string(raw)
-		return plainEmailHTML(text), utf8.RuneCountInString(strings.TrimSpace(text)), nil
+		return plainEmailHTML(text), "", utf8.RuneCountInString(strings.TrimSpace(text)), nil
 	}
-	return extractArticle(raw, rawURL)
+	return extractArticleTitle(raw, rawURL)
 }
 
 func isUTF8MediaType(contentType string) bool {
@@ -123,12 +130,19 @@ func isUTF8MediaType(contentType string) bool {
 }
 
 // extractArticle picks the page's main content and returns it as a fragment.
-// Images and links are made absolute so the EPUB pipeline can fetch them.
 func extractArticle(raw []byte, pageURL string) (string, int, error) {
+	fragment, _, chars, err := extractArticleTitle(raw, pageURL)
+	return fragment, chars, err
+}
+
+// extractArticleTitle also returns the page's <title>/og:title, captured before
+// the boilerplate (and the head) are dropped.
+func extractArticleTitle(raw []byte, pageURL string) (string, string, int, error) {
 	doc, err := html.Parse(bytes.NewReader(raw))
 	if err != nil {
-		return "", 0, fmt.Errorf("parsing %s: %w", pageURL, err)
+		return "", "", 0, fmt.Errorf("parsing %s: %w", pageURL, err)
 	}
+	title := pageTitle(doc)
 	body := findElement(doc, "body")
 	if body == nil {
 		body = doc
@@ -139,9 +153,36 @@ func extractArticle(raw []byte, pageURL string) (string, int, error) {
 	absolutizeURLs(node, pageURL)
 	fragment, err := renderChildren(node)
 	if err != nil {
-		return "", 0, fmt.Errorf("rendering %s: %w", pageURL, err)
+		return "", "", 0, fmt.Errorf("rendering %s: %w", pageURL, err)
 	}
-	return fragment, textChars(node), nil
+	return fragment, title, textChars(node), nil
+}
+
+// pageTitle prefers og:title because <title> often carries a site suffix.
+func pageTitle(doc *html.Node) string {
+	og := ""
+	var title string
+	var walk func(*html.Node)
+	walk = func(n *html.Node) {
+		if n.Type == html.ElementNode && og == "" && n.Data == "meta" {
+			prop := strings.ToLower(strings.TrimSpace(elementAttr(n, "property")))
+			name := strings.ToLower(strings.TrimSpace(elementAttr(n, "name")))
+			if prop == "og:title" || name == "twitter:title" {
+				og = strings.TrimSpace(elementAttr(n, "content"))
+			}
+		}
+		if n.Type == html.ElementNode && title == "" && n.Data == "title" {
+			title = strings.Join(strings.Fields(nodeText(n)), " ")
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			walk(c)
+		}
+	}
+	walk(doc)
+	if og != "" {
+		return og
+	}
+	return title
 }
 
 var articleBoilerplate = map[string]bool{

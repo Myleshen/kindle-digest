@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	digestAuthor = "Daily Digest"
-	bylineLayout = "2 Jan 2006 15:04 MST"
+	digestCoverTitle = "DAILY DIGEST"
+	digestAuthor     = "Daily Digest"
+	bylineLayout     = "2 Jan 2006 15:04 MST"
 )
 
 const digestCSS = `body { font-family: "Bookerly", "Caecilia", Georgia, serif; font-size: 1em; line-height: 1.5; text-align: left; }
@@ -31,19 +32,41 @@ table { max-width: 100%; font-size: 0.9em; }
 .index-feed { color: #555; font-size: 0.85em; }
 `
 
+// bookMeta is what a build needs beyond the entries themselves.
+type bookMeta struct {
+	Title      string
+	CoverTitle string
+	Author     string
+	DateLabel  string
+	Grouped    bool
+}
+
 // buildEPUB writes one flat EPUB (collection mode) and returns its byte size.
 // title becomes dc:title and dateLabel is drawn on the generated cover.
 func buildEPUB(ctx context.Context, entries []*preparedEntry, title, dateLabel, dst string) (int64, error) {
-	return buildBook(ctx, entries, title, dateLabel, dst, false)
+	return buildBook(ctx, entries, bookMeta{
+		Title: title, CoverTitle: digestCoverTitle, Author: digestAuthor, DateLabel: dateLabel,
+	}, dst)
 }
 
 // buildDigestEPUB writes one daily-digest part: a Contents page, a separator
 // page per feed and articles grouped under those separators.
 func buildDigestEPUB(ctx context.Context, entries []*preparedEntry, title, dateLabel, dst string) (int64, error) {
-	return buildBook(ctx, entries, title, dateLabel, dst, true)
+	return buildBook(ctx, entries, bookMeta{
+		Title: title, CoverTitle: digestCoverTitle, Author: digestAuthor, DateLabel: dateLabel, Grouped: true,
+	}, dst)
 }
 
-func buildBook(ctx context.Context, entries []*preparedEntry, title, dateLabel, dst string, grouped bool) (int64, error) {
+// buildCustomEPUB writes a flat book with its own title, cover and author, for
+// URL collections.
+func buildCustomEPUB(ctx context.Context, entries []*preparedEntry, title, coverTitle, author, dateLabel, dst string) (int64, error) {
+	return buildBook(ctx, entries, bookMeta{
+		Title: title, CoverTitle: coverTitle, Author: author, DateLabel: dateLabel,
+	}, dst)
+}
+
+func buildBook(ctx context.Context, entries []*preparedEntry, meta bookMeta, dst string) (int64, error) {
+	title, dateLabel, grouped := meta.Title, meta.DateLabel, meta.Grouped
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -55,7 +78,7 @@ func buildBook(ctx context.Context, entries []*preparedEntry, title, dateLabel, 
 	defer func() { _ = os.RemoveAll(tmpDir) }()
 
 	book := epub.NewEpub(title)
-	book.SetAuthor(digestAuthor)
+	book.SetAuthor(meta.Author)
 	book.SetLang("en")
 
 	cssPath := filepath.Join(tmpDir, "digest.css")
@@ -67,7 +90,7 @@ func buildBook(ctx context.Context, entries []*preparedEntry, title, dateLabel, 
 		return 0, fmt.Errorf("adding CSS: %w", err)
 	}
 
-	coverData, err := generateCover(dateLabel)
+	coverData, err := generateCoverTitle(meta.CoverTitle, dateLabel)
 	if err != nil {
 		return 0, err
 	}
