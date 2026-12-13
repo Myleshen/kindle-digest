@@ -128,6 +128,19 @@ By default the tool exports the last 24 hours of entries and emails the digest. 
 
 On-demand runs are **generate-only** unless you pass `-send`; `-send` needs a complete SMTP block in the config and fails with an error otherwise. The plain daily run needs no `-send` (it sends from the config), so `-send` on its own is an error. The output is named `<Feed title> - N articles - <date>.epub`, with `, Part N` appended when the article count needs more than one volume.
 
+### Arbitrary URLs
+
+`-url` builds one book from an explicit list of pages, independent of Miniflux and the daily run. Repeat it up to 50 times; `-title` names the book (default `Web Articles`). Pages go through the same extractor as the Linkwarden source, which rejects anything that is not a public http(s) URL — loopback, private, link-local and CGNAT addresses are refused, and redirects are re-checked. Images are downscaled to 1400 px wide so diagrams stay legible on the Kindle.
+
+```sh
+./kindle-digest -config config.json \
+  -url https://example.com/a -url https://example.com/b \
+  -title "Reading List"
+./kindle-digest -config config.json -url https://example.com/a -title "Reading List" -send
+```
+
+Output is named `<title> - <date> <HHMM>.epub`, time-stamped so same-day runs do not overwrite each other. Like collection mode, URL books are **generate-only** unless you pass `-send`. Pages with fewer than 800 characters of extracted text are skipped.
+
 ### Time windows
 
 `-since` and `-until` replace the default last-24-hours window. Both accept RFC3339 (`2026-11-26T06:00:00+05:30`), `2006-01-02T15:04` and `2006-01-02`; the two short forms are read in `Asia/Kolkata`, and a bare date means local midnight. The window is half-open, `[since, until)`, and `-until` defaults to now. `-until` without `-since` is an error.

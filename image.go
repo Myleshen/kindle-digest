@@ -26,10 +26,15 @@ const (
 	coverHeight   = 1600
 )
 
-// processImage decodes any supported image, flattens it onto white (which also
-// removes any alpha channel and normalizes WebP), downscales it to at most
-// maxImageWidth pixels wide and re-encodes it as a JPEG.
+// processImage normalizes an image for the daily digest and collection modes.
 func processImage(data []byte) ([]byte, error) {
+	return processImageWidth(data, maxImageWidth)
+}
+
+// processImageWidth decodes any supported image, flattens it onto white (which
+// also removes any alpha channel and normalizes WebP), downscales it to at most
+// width pixels wide and re-encodes it as a JPEG.
+func processImageWidth(data []byte, width int) ([]byte, error) {
 	src, _, err := image.Decode(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decoding image: %w", err)
@@ -41,9 +46,12 @@ func processImage(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("decoding image: empty bounds %v", bounds)
 	}
 
+	if width < 1 {
+		width = maxImageWidth
+	}
 	nw, nh := w, h
-	if w > maxImageWidth {
-		nw = maxImageWidth
+	if w > width {
+		nw = width
 		nh = int(math.Round(float64(h) * float64(nw) / float64(w)))
 		if nh < 1 {
 			nh = 1
@@ -61,13 +69,19 @@ func processImage(data []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// generateCover renders a 1200x1600 near-black cover with light-grey text.
+// generateCover renders the daily digest's cover.
 func generateCover(dateLabel string) ([]byte, error) {
+	return generateCoverTitle(digestCoverTitle, dateLabel)
+}
+
+// generateCoverTitle renders a 1200x1600 near-black cover with light-grey
+// text. The title is scaled down to fit wider book names.
+func generateCoverTitle(title, dateLabel string) ([]byte, error) {
 	dst := image.NewRGBA(image.Rect(0, 0, coverWidth, coverHeight))
 	draw.Draw(dst, dst.Bounds(), image.NewUniform(color.RGBA{R: 18, G: 18, B: 18, A: 255}), image.Point{}, draw.Src)
 
 	text := color.RGBA{R: 215, G: 215, B: 215, A: 255}
-	drawCenteredText(dst, "DAILY DIGEST", 10, coverWidth/2, 680, text)
+	drawCenteredText(dst, title, coverScale(title), coverWidth/2, 680, text)
 	drawCenteredText(dst, dateLabel, 6, coverWidth/2, 840, text)
 
 	var buf bytes.Buffer
@@ -75,6 +89,24 @@ func generateCover(dateLabel string) ([]byte, error) {
 		return nil, fmt.Errorf("encoding cover JPEG: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// coverScale picks the largest integer scale (2-10) that keeps title on one
+// line inside the cover's margins.
+func coverScale(title string) int {
+	const maxScale = 10
+	w := font.MeasureString(basicfont.Face7x13, title).Ceil()
+	if w == 0 {
+		return maxScale
+	}
+	scale := (coverWidth - 80) / w
+	if scale > maxScale {
+		scale = maxScale
+	}
+	if scale < 2 {
+		scale = 2
+	}
+	return scale
 }
 
 // drawCenteredText draws text with the built-in bitmap font, scaled up by an
