@@ -209,9 +209,9 @@ The sweep pages through every link, ignores links that already carry any of the 
 ./kindle-digest -config config.json -serve 0.0.0.0:8090
 ```
 
-Two actions: **Send today's digest now** (the same daily run as cron, following the config's send mode) and a **custom run** — any feed or all feeds, optional since/until dates, a limit of 1–500 and an explicit *Send to Kindle* checkbox. The page polls `/api/status`, so the current run and the last five runs (kept in memory, lost on restart) show their outcome, parts and sizes without a reload. Only one run happens at a time: the UI single-flights and takes the same `flock` in `output_dir` as a CLI or cron run, so overlapping runs are rejected instead of racing.
+Actions: **Send today's digest now** (the same daily run as cron, following the config's send mode), a **custom run** — any feed or all feeds, optional since/until dates, a limit of 1–500 and an explicit *Send to Kindle* checkbox — and **From links**: paste one URL per line (up to 50) plus an optional book title to build an EPUB from arbitrary articles. The page polls `/api/status`, so the current run and the last five runs (kept in memory, lost on restart) show their outcome, parts and sizes without a reload. Only one run happens at a time: the UI single-flights and takes the same `flock` in `output_dir` as a CLI or cron run, so overlapping runs are rejected instead of racing.
 
-The UI deliberately has no EPUB download or file browser — it triggers runs and reports status, and files stay on disk under `output_dir`. It has no TLS or user management of its own, so put it behind your reverse proxy or VPN and treat `web_token` like a password.
+Each part under **Recent digests** has **Download**, which serves that EPUB behind the same token, and **Send**, which re-emails an existing file without rebuilding it. There is still no file browser: Download resolves a bare filename inside a `YYYY-MM-DD` output directory and refuses anything that is not an `.epub` laid out that way. Edition is behind your reverse proxy or VPN; treat `web_token` like a password.
 
 ### Run manifests and marking read
 

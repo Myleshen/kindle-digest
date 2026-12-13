@@ -12,6 +12,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -82,12 +83,14 @@ func (r *runRecord) ModeText() string {
 }
 
 type formState struct {
-	Feed   string
-	Since  string
-	Until  string
-	Limit  int
-	Send   bool
-	Errors map[string]string
+	Feed     string
+	URLs     string
+	URLTitle string
+	Since    string
+	Until    string
+	Limit    int
+	Send     bool
+	Errors   map[string]string
 }
 
 // backlogInfo is the dashboard's older-unread catch-up card.
@@ -110,6 +113,7 @@ type pageData struct {
 	Error    string
 	Running  bool
 	Refresh  bool
+	CanSend  bool
 }
 
 // webApp serves the dashboard and owns the single background run.
@@ -144,9 +148,12 @@ func newWebApp(cfg *Config, log *logger) *webApp {
 		started := time.Now()
 		var res *runResult
 		var err error
-		if opts.feed != "" {
+		switch {
+		case len(opts.urls) > 0:
+			res, err = runURLs(a.cfg, a.log, started, opts)
+		case opts.feed != "":
 			res, err = runCollection(a.cfg, a.log, started, opts)
-		} else {
+		default:
 			res, err = runDigest(a.cfg, a.log, started, opts)
 		}
 		notifyRun(a.cfg, a.log, res, err)
@@ -165,11 +172,12 @@ func newWebApp(cfg *Config, log *logger) *webApp {
 	}
 
 	funcs := template.FuncMap{
-		"time":     func(t time.Time) string { return t.In(digestLocation).Format("2 Jan 15:04") },
-		"rfc3339":  func(t time.Time) string { return t.Format(time.RFC3339) },
-		"bytes":    fmtBytes,
-		"duration": func(ms int64) string { return (time.Duration(ms) * time.Millisecond).Round(time.Millisecond).String() },
-		"itoa":     func(n int64) string { return strconv.FormatInt(n, 10) },
+		"time":       func(t time.Time) string { return t.In(digestLocation).Format("2 Jan 15:04") },
+		"rfc3339":    func(t time.Time) string { return t.Format(time.RFC3339) },
+		"bytes":      fmtBytes,
+		"duration":   func(ms int64) string { return (time.Duration(ms) * time.Millisecond).Round(time.Millisecond).String() },
+		"itoa":       func(n int64) string { return strconv.FormatInt(n, 10) },
+		"pathescape": func(s string) string { return url.PathEscape(s) },
 	}
 	a.tmpl = template.Must(template.New("web").Funcs(funcs).Parse(webTemplates))
 
@@ -179,6 +187,8 @@ func newWebApp(cfg *Config, log *logger) *webApp {
 	a.mux.HandleFunc("POST /run", a.authorize(a.startRun))
 	a.mux.HandleFunc("POST /mark-read", a.authorize(a.markRead))
 	a.mux.HandleFunc("POST /mark-backlog", a.authorize(a.markBacklog))
+	a.mux.HandleFunc("GET /files/{name}", a.authorize(a.download))
+	a.mux.HandleFunc("POST /send-file", a.authorize(a.sendFile))
 	a.mux.HandleFunc("GET /api/status", a.authorize(a.apiStatus))
 	return a
 }
@@ -278,6 +288,7 @@ func (a *webApp) pageData() pageData {
 		Form:    formState{Limit: defaultCollectionLimit, Send: true},
 		Running: a.running != nil,
 		Refresh: a.running != nil,
+		CanSend: a.cfg.sendMode(),
 	}
 	for _, r := range a.runs {
 		data.Runs = append(data.Runs, cloneRecord(r))
@@ -360,6 +371,33 @@ func (a *webApp) startRun(w http.ResponseWriter, r *http.Request) {
 		data.Error = "Unknown run mode."
 		a.renderRunError(w, r, wantJSON, data, http.StatusBadRequest)
 		return
+	case "urls":
+		urls := parseURLs(r.FormValue("urls"))
+		fs := formState{
+			URLs:     strings.Join(urls, "\n"),
+			URLTitle: strings.TrimSpace(r.FormValue("url_title")),
+			Limit:    defaultCollectionLimit,
+			Send:     r.FormValue("send") != "",
+			Errors:   map[string]string{},
+		}
+		if len(urls) == 0 {
+			fs.Errors["urls"] = "Add at least one URL, one per line."
+		} else if len(urls) > maxURLs {
+			fs.Errors["urls"] = fmt.Sprintf("At most %d URLs per run.", maxURLs)
+		}
+		opts = options{
+			urls:         urls,
+			urlTitle:     fs.URLTitle,
+			send:         fs.Send,
+			generateOnly: !fs.Send,
+		}
+		label = linkLabel(len(urls), fs.URLTitle, fs.Send)
+		data.Form = fs
+		if msg := fs.Errors["urls"]; msg != "" {
+			data.Error = msg
+			a.renderRunError(w, r, wantJSON, data, http.StatusBadRequest)
+			return
+		}
 	}
 
 	a.mu.Lock()
@@ -572,6 +610,84 @@ func (a *webApp) redirectFlash(w http.ResponseWriter, r *http.Request, msg strin
 	http.Redirect(w, r, "/?"+q.Encode(), http.StatusSeeOther)
 }
 
+// findOutputFile resolves an EPUB name to the date directory it was written in.
+// Packed names carry the run's date and time, so a basename is unique.
+func findOutputFile(outputDir, name string) (string, bool) {
+	if name == "" || name != filepath.Base(name) || !strings.HasSuffix(name, ".epub") {
+		return "", false
+	}
+	entries, err := os.ReadDir(outputDir)
+	if err != nil {
+		return "", false
+	}
+	for i := len(entries) - 1; i >= 0; i-- {
+		d := entries[i]
+		if !d.IsDir() {
+			continue
+		}
+		if _, err := time.Parse("2006-01-02", d.Name()); err != nil {
+			continue
+		}
+		path := filepath.Join(outputDir, d.Name(), name)
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+// download serves a generated EPUB so it can be previewed or side-loaded.
+func (a *webApp) download(w http.ResponseWriter, r *http.Request) {
+	path, ok := findOutputFile(a.cfg.OutputDir, r.PathValue("name"))
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "application/epub+zip")
+	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
+}
+
+// sendFile emails an EPUB that a previous run already wrote.
+func (a *webApp) sendFile(w http.ResponseWriter, r *http.Request) {
+	if !a.cfg.sendMode() {
+		a.redirectFlash(w, r, "SMTP is not configured; cannot send.", true)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("file"))
+	path, ok := findOutputFile(a.cfg.OutputDir, name)
+	if !ok {
+		a.redirectFlash(w, r, "That EPUB is not in the output directory.", true)
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		a.redirectFlash(w, r, "Reading that EPUB failed: "+err.Error(), true)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	m := &mailer{cfg: a.cfg, log: a.log, interval: sendInterval}
+	subject := strings.SplitN(name, ", Part ", 2)[0]
+	if err := sendMailer(m, ctx, []*part{{path: path, size: info.Size()}}, subject); err != nil {
+		a.log.error("sending existing file %s: %v", name, err)
+		a.redirectFlash(w, r, err.Error(), true)
+		return
+	}
+	a.log.info("sent existing file %q to Kindle", name)
+	a.redirectFlash(w, r, "Sent "+name+" to Kindle.", false)
+}
+
 func (a *webApp) apiStatus(w http.ResponseWriter, r *http.Request) {
 	data := a.pageData()
 	a.writeJSON(w, http.StatusOK, map[string]any{
@@ -631,6 +747,23 @@ func runLabel(fs formState) string {
 	}
 	label += " · limit " + strconv.Itoa(fs.Limit)
 	if fs.Send {
+		return label + " · send"
+	}
+	return label + " · generate only"
+}
+
+// parseURLs splits the textarea into one URL per field and ignores blank lines.
+func parseURLs(raw string) []string {
+	return strings.Fields(raw)
+}
+
+// linkLabel is the dashboard label for a URL-collection run.
+func linkLabel(n int, title string, send bool) string {
+	label := fmt.Sprintf("%d %s", n, plural(n, "link", "links"))
+	if t := asciiFilename(title); t != "" {
+		label += " · " + t
+	}
+	if send {
 		return label + " · send"
 	}
 	return label + " · generate only"
