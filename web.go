@@ -367,10 +367,6 @@ func (a *webApp) startRun(w http.ResponseWriter, r *http.Request) {
 			a.renderRunError(w, r, wantJSON, data, http.StatusBadRequest)
 			return
 		}
-	default:
-		data.Error = "Unknown run mode."
-		a.renderRunError(w, r, wantJSON, data, http.StatusBadRequest)
-		return
 	case "urls":
 		urls := parseURLs(r.FormValue("urls"))
 		fs := formState{
@@ -398,6 +394,10 @@ func (a *webApp) startRun(w http.ResponseWriter, r *http.Request) {
 			a.renderRunError(w, r, wantJSON, data, http.StatusBadRequest)
 			return
 		}
+	default:
+		data.Error = "Unknown run mode."
+		a.renderRunError(w, r, wantJSON, data, http.StatusBadRequest)
+		return
 	}
 
 	a.mu.Lock()
