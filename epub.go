@@ -57,14 +57,8 @@ func buildDigestEPUB(ctx context.Context, entries []*preparedEntry, title, dateL
 	}, dst)
 }
 
-// buildCustomEPUB writes a flat book with its own title, cover and author, for
-// URL collections.
-func buildCustomEPUB(ctx context.Context, entries []*preparedEntry, title, coverTitle, author, dateLabel, dst string) (int64, error) {
-	return buildBook(ctx, entries, bookMeta{
-		Title: title, CoverTitle: coverTitle, Author: author, DateLabel: dateLabel,
-	}, dst)
-}
-
+// buildBook writes one EPUB and returns its byte size. Grouped books add a
+// Contents page and a separator page per feed; flat books only get the Index.
 func buildBook(ctx context.Context, entries []*preparedEntry, meta bookMeta, dst string) (int64, error) {
 	title, dateLabel, grouped := meta.Title, meta.DateLabel, meta.Grouped
 	if err := ctx.Err(); err != nil {
