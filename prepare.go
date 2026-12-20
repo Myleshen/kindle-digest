@@ -25,6 +25,7 @@ const (
 	partOverhead         = 20_000
 	truncationReserve    = 50_000
 	minTruncatedHTML     = 10_000
+	maxTableRows         = 50
 
 	// Chrome desktop user agent; some image hosts reject unknown clients.
 	chromeUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -563,6 +564,166 @@ func cleanupXHTML(root *html.Node) {
 		}
 	}
 	walk(root, false)
+	splitLargeTables(root)
+}
+
+// splitLargeTables breaks tables with many rows into smaller tables so
+// Send-to-Kindle does not fall back to a fixed-layout document (E016).
+func splitLargeTables(n *html.Node) {
+	for c := n.FirstChild; c != nil; {
+		next := c.NextSibling
+		splitLargeTables(c)
+		c = next
+	}
+	if n.Type == html.ElementNode && n.Data == "table" {
+		splitTable(n)
+	}
+}
+
+func splitTable(table *html.Node) {
+	var headerRows, dataRows, footerRows, other []*html.Node
+	var collectRows func(*html.Node, *[]*html.Node)
+	collectRows = func(parent *html.Node, rows *[]*html.Node) {
+		for c := parent.FirstChild; c != nil; c = c.NextSibling {
+			if c.Type == html.ElementNode && c.Data == "tr" {
+				*rows = append(*rows, c)
+			}
+		}
+	}
+	for c := table.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode {
+			continue
+		}
+		switch c.Data {
+		case "caption", "colgroup":
+			other = append(other, c)
+		case "thead":
+			collectRows(c, &headerRows)
+		case "tbody":
+			collectRows(c, &dataRows)
+		case "tfoot":
+			collectRows(c, &footerRows)
+		case "tr":
+			dataRows = append(dataRows, c)
+		}
+	}
+	if len(headerRows) == 0 && len(dataRows) > 0 && isHeaderRow(dataRows[0]) {
+		headerRows = append(headerRows, dataRows[0])
+		dataRows = dataRows[1:]
+	}
+	if len(headerRows)+len(dataRows)+len(footerRows) <= maxTableRows {
+		return
+	}
+	chunkSize := maxTableRows - len(headerRows)
+	if chunkSize < 1 {
+		chunkSize = maxTableRows
+	}
+	parent := table.Parent
+	if parent == nil {
+		return
+	}
+	first := true
+	for start := 0; start < len(dataRows); start += chunkSize {
+		end := start + chunkSize
+		if end > len(dataRows) {
+			end = len(dataRows)
+		}
+		last := end == len(dataRows)
+		chunk := &html.Node{Type: html.ElementNode, Data: "table", Attr: cloneAttrs(table.Attr, first)}
+		if first {
+			for _, c := range other {
+				detach(c)
+				chunk.AppendChild(c)
+			}
+		}
+		if len(headerRows) > 0 {
+			thead := &html.Node{Type: html.ElementNode, Data: "thead"}
+			for _, row := range headerRows {
+				if first {
+					detach(row)
+					thead.AppendChild(row)
+				} else {
+					clone := cloneNode(row)
+					stripIDs(clone)
+					thead.AppendChild(clone)
+				}
+			}
+			chunk.AppendChild(thead)
+		}
+		tbody := &html.Node{Type: html.ElementNode, Data: "tbody"}
+		for _, row := range dataRows[start:end] {
+			detach(row)
+			tbody.AppendChild(row)
+		}
+		chunk.AppendChild(tbody)
+		if last && len(footerRows) > 0 {
+			tfoot := &html.Node{Type: html.ElementNode, Data: "tfoot"}
+			for _, row := range footerRows {
+				detach(row)
+				tfoot.AppendChild(row)
+			}
+			chunk.AppendChild(tfoot)
+		}
+		parent.InsertBefore(chunk, table)
+		first = false
+	}
+	parent.RemoveChild(table)
+}
+
+func isHeaderRow(row *html.Node) bool {
+	hasTH := false
+	for c := row.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type != html.ElementNode {
+			continue
+		}
+		if c.Data == "td" {
+			return false
+		}
+		if c.Data == "th" {
+			hasTH = true
+		}
+	}
+	return hasTH
+}
+
+func detach(n *html.Node) {
+	if n.Parent != nil {
+		n.Parent.RemoveChild(n)
+	}
+}
+
+func cloneAttrs(attrs []html.Attribute, keepID bool) []html.Attribute {
+	out := make([]html.Attribute, 0, len(attrs))
+	for _, a := range attrs {
+		if !keepID && strings.EqualFold(a.Key, "id") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func cloneNode(n *html.Node) *html.Node {
+	clone := &html.Node{
+		Type:      n.Type,
+		DataAtom:  n.DataAtom,
+		Data:      n.Data,
+		Namespace: n.Namespace,
+		Attr:      append([]html.Attribute(nil), n.Attr...),
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		clone.AppendChild(cloneNode(c))
+	}
+	return clone
+}
+
+func stripIDs(n *html.Node) {
+	if n.Type == html.ElementNode {
+		removeElementAttr(n, "id")
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		stripIDs(c)
+	}
 }
 
 func sanitizeAnchor(n *html.Node, ids map[string]bool) {

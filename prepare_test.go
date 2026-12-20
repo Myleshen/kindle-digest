@@ -363,6 +363,37 @@ func TestSanitizeCleansInvalidXHTML(t *testing.T) {
 	}
 }
 
+func TestSanitizeSplitsLargeTables(t *testing.T) {
+	row := `<tr><td>row</td><td>value</td></tr>`
+	large := `<table id="big" class="data"><thead><tr><th>Run</th><th>Value</th></tr></thead><tbody>` +
+		strings.Repeat(row, 2*maxTableRows+1) + `</tbody></table>`
+	out := sanitizeFragment(t, large)
+
+	if got := strings.Count(out, "<table"); got != 3 {
+		t.Errorf("expected 3 split tables, got %d: %s", got, out)
+	}
+	if got := strings.Count(out, "<th>Run</th>"); got != 3 {
+		t.Errorf("expected header repeated in 3 tables, got %d: %s", got, out)
+	}
+	if got := strings.Count(out, "<td>row</td>"); got != 2*maxTableRows+1 {
+		t.Errorf("expected all data rows preserved, got %d: %s", got, out)
+	}
+	if got := strings.Count(out, `id="big"`); got != 1 {
+		t.Errorf("expected id only on first table, got %d: %s", got, out)
+	}
+	if got := strings.Count(out, `class="data"`); got != 3 {
+		t.Errorf("expected table attributes on every chunk, got %d: %s", got, out)
+	}
+	if err := xml.Unmarshal([]byte("<root>"+out+"</root>"), new(any)); err != nil {
+		t.Errorf("split table is not well-formed: %v: %s", err, out)
+	}
+
+	small := sanitizeFragment(t, `<table><tbody>`+strings.Repeat(row, maxTableRows)+`</tbody></table>`)
+	if got := strings.Count(small, "<table"); got != 1 {
+		t.Errorf("expected small table to stay intact, got %d: %s", got, small)
+	}
+}
+
 func TestProcessImageFlattensAlpha(t *testing.T) {
 	out, err := processImage(makeTestPNG(100, 40, true))
 	if err != nil {
