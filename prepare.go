@@ -582,8 +582,7 @@ func splitLargeTables(n *html.Node) {
 
 func splitTable(table *html.Node) {
 	var headerRows, dataRows, footerRows, other []*html.Node
-	var collectRows func(*html.Node, *[]*html.Node)
-	collectRows = func(parent *html.Node, rows *[]*html.Node) {
+	collectRows := func(parent *html.Node, rows *[]*html.Node) {
 		for c := parent.FirstChild; c != nil; c = c.NextSibling {
 			if c.Type == html.ElementNode && c.Data == "tr" {
 				*rows = append(*rows, c)
