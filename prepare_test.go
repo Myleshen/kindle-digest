@@ -325,6 +325,12 @@ func TestSanitizeCleansInvalidXHTML(t *testing.T) {
 			present: []string{`href="https://example.org"`, `datetime="2026-02-05"`, "Feb 5"},
 		},
 		{
+			name:    "inline styles are dropped",
+			input:   `<div style="position:relative;--radix-scroll-area-corner-width:0px">box</div><code style="display:grid">x := 1</code><img src="../images/a.jpg" style="position:absolute;height:100%;color:transparent">`,
+			absent:  []string{"style=", "position:", "display:grid", "--radix", "color:transparent"},
+			present: []string{"box", "x := 1", `src="../images/a.jpg"`},
+		},
+		{
 			name:    "block elements inside phrasing content become spans",
 			input:   `<h1 id="h">Title<div><div id="§title"></div></div></h1><span><div>inside</div></span><figure><figcaption>ok</figcaption></figure><figcaption>orphan</figcaption>`,
 			absent:  []string{"<div", "<figcaption>orphan"},
