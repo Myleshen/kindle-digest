@@ -296,11 +296,65 @@ func sanitizeFragment(t *testing.T, content string) string {
 		t.Fatal("parsed HTML has no body element")
 	}
 	stripElements(body)
+	sanitizeNesting(body)
+	cleanupXHTML(body)
 	out, err := renderChildren(body)
 	if err != nil {
 		t.Fatalf("rendering HTML: %v", err)
 	}
 	return out
+}
+
+func TestSanitizeCleansInvalidXHTML(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		absent  []string
+		present []string
+	}{
+		{
+			name:    "dead fragment links lose href but live targets keep it",
+			input:   `<a id="live"></a><a href="#live">go</a><a href="#missing">dead</a><a href="#gone"></a><span id="with space"></span><a href="#with%20space">spaced</a>`,
+			absent:  []string{`href="#missing"`, `href="#gone"`},
+			present: []string{`href="#live"`, `href="#with%20space"`},
+		},
+		{
+			name:    "invalid attributes and datetime values are dropped",
+			input:   `<a trigger-id="1" href="https://example.org">link</a><time datetime="2026-2-5">Feb 5</time><time datetime="2026-02-05">Feb 5</time>`,
+			absent:  []string{"trigger-id"},
+			present: []string{`href="https://example.org"`, `datetime="2026-02-05"`, "Feb 5"},
+		},
+		{
+			name:    "block elements inside phrasing content become spans",
+			input:   `<h1 id="h">Title<div><div id="§title"></div></div></h1><span><div>inside</div></span><figure><figcaption>ok</figcaption></figure><figcaption>orphan</figcaption>`,
+			absent:  []string{"<div", "<figcaption>orphan"},
+			present: []string{"<span", "inside", "<figure><figcaption>ok</figcaption></figure>", "<p>orphan</p>"},
+		},
+		{
+			name:    "links are validated and query spaces encoded",
+			input:   `<a href="https://selfh.st/apps?tag=Habit Tracking">ok</a><a href="%5Bhttps://example.org%5D(https://example.org)" target="_blank" rel="noopener">bad</a><a href="/relative">rel</a><a href="mailto:a@example.org">mail</a>`,
+			absent:  []string{"%5Bhttps", `href="/relative"`, "target="},
+			present: []string{`href="https://selfh.st/apps?tag=Habit%20Tracking"`, `href="mailto:a@example.org"`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := sanitizeFragment(t, tt.input)
+			for _, banned := range tt.absent {
+				if strings.Contains(body, banned) {
+					t.Errorf("output still contains %q:\n%s", banned, body)
+				}
+			}
+			for _, want := range tt.present {
+				if !strings.Contains(body, want) {
+					t.Errorf("output is missing %q:\n%s", want, body)
+				}
+			}
+			if err := xml.Unmarshal([]byte("<root>"+body+"</root>"), new(any)); err != nil {
+				t.Errorf("output is not well-formed XML: %v\n%s", err, body)
+			}
+		})
+	}
 }
 
 func TestProcessImageFlattensAlpha(t *testing.T) {

@@ -69,6 +69,7 @@ var dropAttrs = map[string]bool{
 	"url-id":                 true,
 	"fs-socialshare-element": true,
 	"fs-readtime-element":    true,
+	"trigger-id":             true,
 }
 
 type preparedImage struct {
@@ -186,6 +187,7 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 
 	stripElements(body)
 	sanitizeNesting(body)
+	cleanupXHTML(body)
 	imgNodes := collectImages(body)
 	referer := entry.Referer
 	if referer == "" {
@@ -347,7 +349,11 @@ func (e *preparedEntry) truncate(limit int) {
 	// Rebuild the DOM so later image drops operate on the truncated document.
 	if doc, err := html.Parse(strings.NewReader(e.htmlBody)); err == nil {
 		if body := findElement(doc, "body"); body != nil {
+			cleanupXHTML(body)
 			e.dom = body
+			if rendered, err := renderChildren(body); err == nil {
+				e.htmlBody = rendered
+			}
 		}
 	}
 	kept := e.images[:0]
@@ -420,18 +426,23 @@ func stripElements(n *html.Node) {
 // inlineParents are elements whose content model is phrasing-only, so a block
 // element inside them would make the XHTML invalid.
 var inlineParents = map[string]bool{
-	"a": true, "p": true, "span": true, "strong": true, "em": true, "b": true,
-	"i": true, "code": true, "small": true, "sup": true, "sub": true,
-	"summary": true, "label": true, "cite": true, "q": true,
-	"h1": true, "h2": true, "h3": true, "h4": true, "h5": true, "h6": true,
+	"a": true, "abbr": true, "b": true, "bdi": true, "bdo": true, "cite": true,
+	"code": true, "data": true, "dfn": true, "em": true, "h1": true, "h2": true,
+	"h3": true, "h4": true, "h5": true, "h6": true, "i": true, "kbd": true,
+	"label": true, "mark": true, "p": true, "pre": true, "q": true, "s": true,
+	"samp": true, "small": true, "span": true, "strong": true, "sub": true,
+	"summary": true, "sup": true, "time": true, "u": true, "var": true,
 }
 
 // blockElements are elements that cannot appear inside phrasing content.
 var blockElements = map[string]bool{
-	"div": true, "figure": true, "figcaption": true, "section": true,
-	"article": true, "header": true, "footer": true, "aside": true,
-	"blockquote": true, "ul": true, "ol": true, "dl": true, "table": true,
-	"pre": true, "p": true,
+	"address": true, "article": true, "aside": true, "blockquote": true,
+	"details": true, "dialog": true, "dd": true, "div": true, "dl": true,
+	"dt": true, "fieldset": true, "figcaption": true, "figure": true,
+	"footer": true, "form": true, "h1": true, "h2": true, "h3": true,
+	"h4": true, "h5": true, "h6": true, "header": true, "hgroup": true,
+	"hr": true, "li": true, "main": true, "nav": true, "ol": true,
+	"p": true, "pre": true, "section": true, "table": true, "ul": true,
 }
 
 // sanitizeNesting removes invalid block-in-inline nesting and unwraps the
@@ -493,6 +504,9 @@ func sanitizeAttributes(n *html.Node) {
 				continue
 			}
 		}
+		if key == "datetime" && n.Data == "time" && !validDatetime(a.Val) {
+			continue
+		}
 		kept = append(kept, a)
 	}
 	n.Attr = kept
@@ -502,6 +516,121 @@ func sanitizeAttributes(n *html.Node) {
 func hasAnyPrefix(s string, prefixes ...string) bool {
 	for _, p := range prefixes {
 		if strings.HasPrefix(s, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanupXHTML repairs XHTML content-model and link problems that the HTML
+// parser allows but EPUB validators reject.
+func cleanupXHTML(root *html.Node) {
+	ids := map[string]bool{}
+	var collectIDs func(*html.Node)
+	collectIDs = func(n *html.Node) {
+		if n.Type == html.ElementNode {
+			if id := elementAttr(n, "id"); id != "" {
+				ids[id] = true
+			}
+		}
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			collectIDs(c)
+		}
+	}
+	collectIDs(root)
+
+	var walk func(*html.Node, bool)
+	walk = func(n *html.Node, inPhrasing bool) {
+		for c := n.FirstChild; c != nil; c = c.NextSibling {
+			childPhrasing := inPhrasing
+			if c.Type == html.ElementNode {
+				if c.Data == "figcaption" && (c.Parent == nil || c.Parent.Data != "figure") {
+					c.Data = "p"
+				}
+				if inPhrasing && blockElements[c.Data] {
+					c.Data = "span"
+				}
+				if c.Data == "a" {
+					sanitizeAnchor(c, ids)
+				}
+				childPhrasing = inPhrasing || inlineParents[c.Data]
+			}
+			walk(c, childPhrasing)
+		}
+	}
+	walk(root, false)
+}
+
+func sanitizeAnchor(n *html.Node, ids map[string]bool) {
+	href := strings.TrimSpace(elementAttr(n, "href"))
+	if strings.HasPrefix(href, "#") {
+		frag := strings.TrimPrefix(href, "#")
+		decoded, err := url.PathUnescape(frag)
+		if frag != "" && (ids[frag] || (err == nil && ids[decoded])) {
+			setElementAttr(n, "href", "#"+strings.ReplaceAll(frag, " ", "%20"))
+			return
+		}
+		anchorToSpan(n)
+		return
+	}
+	if href == "" || strings.ContainsAny(href, "\r\n\t") {
+		anchorToSpan(n)
+		return
+	}
+	u, err := url.Parse(href)
+	if err != nil || u.Scheme == "" {
+		anchorToSpan(n)
+		return
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		if u.Host == "" || strings.ContainsAny(u.Host, " \t") {
+			anchorToSpan(n)
+			return
+		}
+	case "mailto":
+	default:
+		anchorToSpan(n)
+		return
+	}
+	u.RawQuery = strings.ReplaceAll(u.RawQuery, " ", "%20")
+	setElementAttr(n, "href", strings.ReplaceAll(u.String(), " ", "%20"))
+}
+
+// anchorToSpan replaces an anchor whose href was removed so the output stays
+// valid XHTML (EPUBCheck requires href on non-empty anchors and rejects
+// anchor-only attributes on spans).
+func anchorToSpan(n *html.Node) {
+	for _, key := range []string{"href", "target", "rel", "referrerpolicy", "download", "ping", "hreflang", "type", "name"} {
+		removeElementAttr(n, key)
+	}
+	n.Data = "span"
+}
+
+func removeElementAttr(n *html.Node, key string) {
+	kept := n.Attr[:0]
+	for _, a := range n.Attr {
+		if a.Key != key {
+			kept = append(kept, a)
+		}
+	}
+	n.Attr = kept
+}
+
+func validDatetime(s string) bool {
+	if s == "" {
+		return false
+	}
+	s = strings.Replace(s, " ", "T", 1)
+	for _, layout := range []string{
+		"2006", "2006-01", "2006-01-02",
+		"15:04", "15:04:05", "15:04:05.999999999",
+		"2006-01-02T15:04", "2006-01-02T15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04Z07:00", "2006-01-02T15:04:05Z07:00",
+		"2006-01-02T15:04:05.999999999Z07:00",
+	} {
+		if _, err := time.Parse(layout, s); err == nil {
 			return true
 		}
 	}
