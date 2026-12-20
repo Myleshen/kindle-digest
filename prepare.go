@@ -70,6 +70,10 @@ var dropAttrs = map[string]bool{
 	"fs-socialshare-element": true,
 	"fs-readtime-element":    true,
 	"trigger-id":             true,
+	// Inline CSS from publisher markup can carry fixed-layout rules
+	// (position, display:grid, custom properties) that Send-to-Kindle turns
+	// into a fixed-layout PDF; the digest CSS handles typography itself.
+	"style": true,
 }
 
 type preparedImage struct {
