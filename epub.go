@@ -30,6 +30,7 @@ a { color: #000; text-decoration: underline; }
 pre, code { font-family: "Courier Prime", "Courier New", monospace; font-size: 0.85em; white-space: pre-wrap; word-break: break-word; }
 table { max-width: 100%; font-size: 0.9em; }
 .index-feed { color: #555; font-size: 0.85em; }
+.index-summary { color: #222; font-size: 0.9em; margin: 0.15em 0 0.6em; }
 `
 
 // bookMeta is what a build needs beyond the entries themselves.
@@ -248,8 +249,12 @@ func indexHTML(refs []articleRef) string {
 		}
 		fmt.Fprintf(&b, "<h2>%s</h2>\n<ul>\n", h)
 		for _, r := range items {
-			fmt.Fprintf(&b, `<li><a href="%s">%s</a> <span class="index-feed">— %s</span></li>`+"\n",
+			fmt.Fprintf(&b, `<li><a href="%s">%s</a> <span class="index-feed">— %s</span>`,
 				r.filename, html.EscapeString(entryTitle(r.entry)), html.EscapeString(r.entry.FeedTitle))
+			if r.entry.Summary != "" {
+				fmt.Fprintf(&b, `<div class="index-summary">%s</div>`, html.EscapeString(r.entry.Summary))
+			}
+			b.WriteString("</li>\n")
 		}
 		b.WriteString("</ul>\n")
 	}

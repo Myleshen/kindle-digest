@@ -46,6 +46,10 @@ type Config struct {
 	MaxPartBytes   int    `json:"max_part_bytes"`
 	WebToken       string `json:"web_token"`
 
+	// SummaryAPIKey enables a short summary under each article in the index.
+	// Empty disables summaries.
+	SummaryAPIKey string `json:"summary_api_key"`
+
 	// ntfy notifications are on only when NtfyURL, NtfyTopic and NtfyToken
 	// are all set; a partial block is a fatal config error. NtfyClick is an
 	// optional URL opened when the notification is tapped.

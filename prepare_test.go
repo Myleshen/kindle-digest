@@ -63,7 +63,7 @@ func TestPrepareAllDownloadsImagesConcurrentlyInOrder(t *testing.T) {
 	feeds := map[int64]apiFeed{1: {ID: 1, Title: "Feed"}}
 
 	prepared, err := prepareAll(context.Background(), entries, feeds, defaultMaxPartBytes,
-		newImageDownloader(), &logger{buf: io.Discard})
+		newImageDownloader(), nil, &logger{buf: io.Discard})
 	if err != nil {
 		t.Fatalf("prepareAll: %v", err)
 	}
@@ -113,7 +113,7 @@ func TestPrepareAllSkipsFailedImage(t *testing.T) {
 	}
 	prepared, err := prepareAll(context.Background(), []apiEntry{entry},
 		map[int64]apiFeed{1: {ID: 1, Title: "Feed"}}, defaultMaxPartBytes,
-		newImageDownloader(), &logger{buf: io.Discard})
+		newImageDownloader(), nil, &logger{buf: io.Discard})
 	if err != nil {
 		t.Fatalf("prepareAll: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestPrepareEntrySanitizesAndRewritesImages(t *testing.T) {
 	}
 	feed := apiFeed{ID: 42, Title: "Example Feed", SiteURL: "https://example.org/feed"}
 
-	e, err := prepareEntry(context.Background(), 0, entry, feed, defaultMaxPartBytes, newImageDownloader())
+	e, err := prepareEntry(context.Background(), 0, entry, feed, defaultMaxPartBytes, newImageDownloader(), nil)
 	if err != nil {
 		t.Fatalf("prepareEntry: %v", err)
 	}

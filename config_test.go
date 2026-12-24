@@ -203,3 +203,23 @@ func TestLoadConfigMissingFile(t *testing.T) {
 		t.Fatal("loadConfig succeeded for a missing file")
 	}
 }
+
+func TestLoadConfigSummaryAPIKey(t *testing.T) {
+	cfg, err := loadConfig(writeConfigFile(t, validConfig()))
+	if err != nil {
+		t.Fatalf("loadConfig: %v", err)
+	}
+	if cfg.SummaryAPIKey != "" {
+		t.Errorf("SummaryAPIKey = %q, want empty when unset", cfg.SummaryAPIKey)
+	}
+
+	raw := validConfig()
+	raw["summary_api_key"] = "oc_sk_test"
+	cfg, err = loadConfig(writeConfigFile(t, raw))
+	if err != nil {
+		t.Fatalf("loadConfig with summary_api_key: %v", err)
+	}
+	if cfg.SummaryAPIKey != "oc_sk_test" {
+		t.Errorf("SummaryAPIKey = %q, want oc_sk_test", cfg.SummaryAPIKey)
+	}
+}

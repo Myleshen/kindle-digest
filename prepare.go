@@ -90,6 +90,7 @@ type preparedEntry struct {
 	FeedTitle string
 	Author    string
 	URL       string
+	Summary   string
 	Published time.Time
 	// LinkwardenID is the source link's id when this article came from
 	// Linkwarden; 0 otherwise.
@@ -180,7 +181,7 @@ func (d *imageDownloader) fetch(ctx context.Context, src, referer string) ([]byt
 
 // prepareEntry sanitizes one entry's HTML, downloads and normalizes its
 // images, enforces the per-entry image budget and truncates oversized text.
-func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, maxPart int, downloads *imageDownloader) (*preparedEntry, error) {
+func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, maxPart int, downloads *imageDownloader, summaries *summarizer) (*preparedEntry, error) {
 	doc, err := html.Parse(strings.NewReader(entry.Content))
 	if err != nil {
 		return nil, fmt.Errorf("parsing HTML: %w", err)
@@ -264,12 +265,15 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 	if len(e.htmlBody) > maxPart {
 		e.truncate(maxPart - truncationReserve)
 	}
+	if summaries != nil {
+		e.Summary = summaries.summarize(ctx, entry.Title, plainText(body))
+	}
 	return e, nil
 }
 
 // prepareAll prepares entries with a bounded worker pool, keeping the input
 // order in the output (the constants name each article's images).
-func prepareAll(ctx context.Context, entries []apiEntry, feeds map[int64]apiFeed, maxPart int, downloads *imageDownloader, log *logger) ([]*preparedEntry, error) {
+func prepareAll(ctx context.Context, entries []apiEntry, feeds map[int64]apiFeed, maxPart int, downloads *imageDownloader, summaries *summarizer, log *logger) ([]*preparedEntry, error) {
 	slots := make([]*preparedEntry, len(entries))
 	sem := make(chan struct{}, maxConcurrentEntries)
 	var wg sync.WaitGroup
@@ -283,7 +287,7 @@ func prepareAll(ctx context.Context, entries []apiEntry, feeds map[int64]apiFeed
 				return
 			}
 			defer func() { <-sem }()
-			e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], maxPart, downloads)
+			e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], maxPart, downloads, summaries)
 			if err != nil {
 				log.error("skipping entry %d (%q): %v", entry.ID, entry.Title, err)
 				return

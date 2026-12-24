@@ -347,7 +347,7 @@ func TestBuildIndexPage(t *testing.T) {
 	base := time.Date(2026, 11, 20, 9, 0, 0, 0, digestLocation)
 	entries := []*preparedEntry{
 		{Title: "beta", FeedTitle: "Zeta Feed", Published: base, htmlBody: "<p>beta</p>"},
-		{Title: "Apple", FeedTitle: "The Verge", Published: base, htmlBody: "<p>apple</p>"},
+		{Title: "Apple", FeedTitle: "The Verge", Published: base, Summary: "Apple gist & more", htmlBody: "<p>apple</p>"},
 		{Title: "123 tips", FeedTitle: "Feed 3", Published: base, htmlBody: "<p>digits</p>"},
 		{Title: "alpha", FeedTitle: "The Verge", Published: base, htmlBody: "<p>alpha</p>"},
 	}
@@ -399,6 +399,9 @@ func TestBuildIndexPage(t *testing.T) {
 	}
 	if !strings.Contains(indexXML, `class="index-feed"`) {
 		t.Error("index attribution is not styled")
+	}
+	if !strings.Contains(indexXML, `<div class="index-summary">Apple gist &amp; more</div>`) {
+		t.Error("index is missing the article summary")
 	}
 
 	linkRe := regexp.MustCompile(`href="([^"]+\.xhtml)"`)
