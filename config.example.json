@@ -11,6 +11,7 @@
   "log_file": "/opt/kindle-digest/kindle-digest.log",
   "max_part_bytes": 4500000,
   "web_token": "",
+  "summary_api_key": "",
   "ntfy_url": "",
   "ntfy_topic": "",
   "ntfy_token": "",

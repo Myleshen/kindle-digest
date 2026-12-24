@@ -188,7 +188,7 @@ func runCollection(cfg *Config, log *logger, started time.Time, opts options) (*
 	})
 
 	downloads := newImageDownloader()
-	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, log)
+	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, newSummarizer(cfg.SummaryAPIKey, log), log)
 	if err != nil {
 		return nil, err
 	}

@@ -299,7 +299,7 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 
 	downloads := newImageDownloader()
 	prepareStart := time.Now()
-	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, log)
+	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, newSummarizer(cfg.SummaryAPIKey, log), log)
 	if err != nil {
 		return nil, err
 	}
