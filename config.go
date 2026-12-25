@@ -46,8 +46,9 @@ type Config struct {
 	MaxPartBytes   int    `json:"max_part_bytes"`
 	WebToken       string `json:"web_token"`
 
-	// SummaryAPIKey enables a short summary under each article in the index.
-	// Empty disables summaries.
+	// SummaryAPIKey enables a short summary under each article in the index
+	// and duplicate-story filtering in daily/windowed digests (via Jev).
+	// Empty disables both.
 	SummaryAPIKey string `json:"summary_api_key"`
 
 	// ntfy notifications are on only when NtfyURL, NtfyTopic and NtfyToken

@@ -293,13 +293,21 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 		return &runResult{Windowed: windowed}, sourceFailure()
 	}
 
-	sortEntriesByFeed(entries, feeds)
 	log.info("fetched %d entries from %d feeds (published in [%s, %s))",
 		len(entries), len(feeds), since.Format(time.RFC3339), until.Format(time.RFC3339))
 
+	summaries := newSummarizer(cfg.SummaryAPIKey, log)
+	var dedupeDur time.Duration
+	if summaries != nil {
+		dedupeStart := time.Now()
+		entries = summaries.dedupeEntries(ctx, entries, feeds, log)
+		dedupeDur = time.Since(dedupeStart)
+	}
+	sortEntriesByFeed(entries, feeds)
+
 	downloads := newImageDownloader()
 	prepareStart := time.Now()
-	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, newSummarizer(cfg.SummaryAPIKey, log), log)
+	prepared, err := prepareAll(ctx, entries, feeds, cfg.MaxPartBytes, downloads, summaries, log)
 	if err != nil {
 		return nil, err
 	}
@@ -378,8 +386,8 @@ func runDigest(cfg *Config, log *logger, started time.Time, opts options) (*runR
 
 	log.info("summary: entries=%d parts=%d bytes=%d mode=%s duration=%s",
 		len(prepared), len(parts), totalBytes, result.Mode, result.Duration)
-	log.info("timings: fetch=%.1fs linkwarden=%.1fs prepare=%.1fs build=%.1fs total=%.1fs",
-		fetchDur.Seconds(), linkwardenDur.Seconds(), prepareDur.Seconds(),
+	log.info("timings: fetch=%.1fs linkwarden=%.1fs dedupe=%.1fs prepare=%.1fs build=%.1fs total=%.1fs",
+		fetchDur.Seconds(), linkwardenDur.Seconds(), dedupeDur.Seconds(), prepareDur.Seconds(),
 		buildDur.Seconds(), time.Since(started).Seconds())
 	if err := sourceFailure(); err != nil {
 		log.error("sources: the digest above was built without the failed source(s): %v", err)
