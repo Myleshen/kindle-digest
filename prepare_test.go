@@ -172,7 +172,7 @@ func TestPrepareEntrySanitizesAndRewritesImages(t *testing.T) {
 	}
 	feed := apiFeed{ID: 42, Title: "Example Feed", SiteURL: "https://example.org/feed"}
 
-	e, err := prepareEntry(context.Background(), 0, entry, feed, defaultMaxPartBytes, newImageDownloader(), nil)
+	e, err := prepareEntry(context.Background(), 0, entry, feed, defaultMaxPartBytes, newImageDownloader())
 	if err != nil {
 		t.Fatalf("prepareEntry: %v", err)
 	}
@@ -530,6 +530,91 @@ func TestShrinkToFitDropsImagesFirst(t *testing.T) {
 	}
 	if len(e.images) != 1 || e.images[0].Filename != "small.jpg" {
 		t.Errorf("images after shrink = %+v, want only small.jpg", e.images)
+	}
+}
+
+func TestPrepareAllSummarizesWithDedicatedPool(t *testing.T) {
+	var inFlight, peak atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			old := peak.Load()
+			if cur <= old || peak.CompareAndSwap(old, cur) {
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"A short summary."}}]}`)
+	}))
+	defer srv.Close()
+
+	const articles = 6
+	entries := make([]apiEntry, 0, articles)
+	for i := 0; i < articles; i++ {
+		entries = append(entries, apiEntry{
+			ID: int64(i + 1), FeedID: 1, Title: fmt.Sprintf("Article %d", i+1),
+			Content: fmt.Sprintf("<p>Body text for article %d.</p>", i+1), PublishedAt: time.Now(),
+		})
+	}
+	logBuf := &bytes.Buffer{}
+	log := &logger{buf: logBuf}
+	s := newSummarizer("test-key", log)
+	s.endpoint = srv.URL
+	s.startGap = 0
+	s.retryBase = time.Millisecond
+	s.sleep = func(context.Context, time.Duration) error { return nil }
+
+	prepared, err := prepareAll(context.Background(), entries,
+		map[int64]apiFeed{1: {ID: 1, Title: "Feed"}}, defaultMaxPartBytes,
+		newImageDownloader(), s, log)
+	if err != nil {
+		t.Fatalf("prepareAll: %v", err)
+	}
+	if len(prepared) != articles {
+		t.Fatalf("prepared = %d, want %d", len(prepared), articles)
+	}
+	for i, e := range prepared {
+		if e.Summary != "A short summary." {
+			t.Errorf("entry %d summary = %q", i, e.Summary)
+		}
+		if e.Title != entries[i].Title {
+			t.Errorf("entry %d order changed: title %q", i, e.Title)
+		}
+	}
+	if got := peak.Load(); got <= 1 || got > summaryConcurrency {
+		t.Errorf("peak summary requests = %d, want 2..%d", got, summaryConcurrency)
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "summaries: ok=6 skipped=0 failed=0 duration=") {
+		t.Errorf("log missing summary stats: %q", logged)
+	}
+}
+
+func TestPrepareAllSummaryFailureKeepsArticle(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+
+	logBuf := &bytes.Buffer{}
+	log := &logger{buf: logBuf}
+	s := newSummarizer("test-key", log)
+	s.endpoint = srv.URL
+	s.startGap = 0
+
+	entries := []apiEntry{{ID: 1, FeedID: 1, Title: "Article", Content: "<p>Body text.</p>", PublishedAt: time.Now()}}
+	prepared, err := prepareAll(context.Background(), entries,
+		map[int64]apiFeed{1: {ID: 1, Title: "Feed"}}, defaultMaxPartBytes,
+		newImageDownloader(), s, log)
+	if err != nil {
+		t.Fatalf("prepareAll: %v", err)
+	}
+	if len(prepared) != 1 || prepared[0].Summary != "" {
+		t.Fatalf("prepared = %+v, want one article without summary", prepared)
+	}
+	if !strings.Contains(logBuf.String(), "summaries: ok=0 skipped=0 failed=1") {
+		t.Errorf("log missing failure stats: %q", logBuf.String())
 	}
 }
 

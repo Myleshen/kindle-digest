@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/html"
@@ -181,7 +182,7 @@ func (d *imageDownloader) fetch(ctx context.Context, src, referer string) ([]byt
 
 // prepareEntry sanitizes one entry's HTML, downloads and normalizes its
 // images, enforces the per-entry image budget and truncates oversized text.
-func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, maxPart int, downloads *imageDownloader, summaries *summarizer) (*preparedEntry, error) {
+func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, maxPart int, downloads *imageDownloader) (*preparedEntry, error) {
 	doc, err := html.Parse(strings.NewReader(entry.Content))
 	if err != nil {
 		return nil, fmt.Errorf("parsing HTML: %w", err)
@@ -265,37 +266,86 @@ func prepareEntry(ctx context.Context, idx int, entry apiEntry, feed apiFeed, ma
 	if len(e.htmlBody) > maxPart {
 		e.truncate(maxPart - truncationReserve)
 	}
-	if summaries != nil {
-		e.Summary = summaries.summarize(ctx, entry.Title, plainText(body))
-	}
 	return e, nil
 }
 
 // prepareAll prepares entries with a bounded worker pool, keeping the input
-// order in the output (the constants name each article's images).
+// order in the output (the constants name each article's images). When a
+// summarizer is set, a separate small pool summarizes finished entries while
+// the rest are still preparing their images.
 func prepareAll(ctx context.Context, entries []apiEntry, feeds map[int64]apiFeed, maxPart int, downloads *imageDownloader, summaries *summarizer, log *logger) ([]*preparedEntry, error) {
 	slots := make([]*preparedEntry, len(entries))
 	sem := make(chan struct{}, maxConcurrentEntries)
-	var wg sync.WaitGroup
+	var prepWG sync.WaitGroup
+
+	var jobs chan *preparedEntry
+	var summaryWG sync.WaitGroup
+	var summaryOK, summaryFailed, summarySkipped atomic.Int64
+	var summaryStartOnce sync.Once
+	var summaryStart time.Time
+	if summaries != nil {
+		jobs = make(chan *preparedEntry)
+		for range summaryConcurrency {
+			summaryWG.Add(1)
+			go func() {
+				defer summaryWG.Done()
+				for e := range jobs {
+					if ctx.Err() != nil {
+						return
+					}
+					summaryStartOnce.Do(func() { summaryStart = time.Now() })
+					text := plainText(e.dom)
+					if text == "" {
+						summarySkipped.Add(1)
+						continue
+					}
+					summary := summaries.summarize(ctx, e.Title, text)
+					if summary == "" {
+						summaryFailed.Add(1)
+						continue
+					}
+					e.Summary = summary
+					summaryOK.Add(1)
+				}
+			}()
+		}
+	}
+
 	for i, entry := range entries {
-		wg.Add(1)
+		prepWG.Add(1)
 		go func(i int, entry apiEntry) {
-			defer wg.Done()
+			defer prepWG.Done()
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
 				return
 			}
 			defer func() { <-sem }()
-			e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], maxPart, downloads, summaries)
+			e, err := prepareEntry(ctx, i, entry, feeds[entry.FeedID], maxPart, downloads)
 			if err != nil {
 				log.error("skipping entry %d (%q): %v", entry.ID, entry.Title, err)
 				return
 			}
 			slots[i] = e
+			if jobs != nil {
+				select {
+				case jobs <- e:
+				case <-ctx.Done():
+				}
+			}
 		}(i, entry)
 	}
-	wg.Wait()
+	prepWG.Wait()
+	if jobs != nil {
+		close(jobs)
+		summaryWG.Wait()
+		duration := time.Duration(0)
+		if !summaryStart.IsZero() {
+			duration = time.Since(summaryStart).Round(time.Millisecond)
+		}
+		log.info("summaries: ok=%d skipped=%d failed=%d duration=%s",
+			summaryOK.Load(), summarySkipped.Load(), summaryFailed.Load(), duration)
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

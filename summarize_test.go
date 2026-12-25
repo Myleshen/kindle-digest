@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -210,6 +211,104 @@ func TestSummarizeRetriesNetworkError(t *testing.T) {
 	}
 	if !strings.Contains(log.buf.(*bytes.Buffer).String(), "failed after 3 attempt(s)") {
 		t.Errorf("log = %q, want failure warning", log.buf.(*bytes.Buffer).String())
+	}
+}
+
+func TestSummarizeSpacesRequestStarts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"Summary."}}]}`)
+	}))
+	defer srv.Close()
+
+	s := newSummarizer("test-key", &logger{buf: &bytes.Buffer{}})
+	s.endpoint = srv.URL
+	s.retryBase = time.Millisecond
+	s.startGap = time.Hour
+	var slept []time.Duration
+	s.sleep = func(_ context.Context, d time.Duration) error {
+		slept = append(slept, d)
+		return nil
+	}
+
+	if got := s.summarize(context.Background(), "Title", "Body text."); got != "Summary." {
+		t.Fatalf("first summary = %q", got)
+	}
+	if len(slept) != 0 {
+		t.Fatalf("first request slept %v, want none", slept)
+	}
+	if got := s.summarize(context.Background(), "Title", "Body text."); got != "Summary." {
+		t.Fatalf("second summary = %q", got)
+	}
+	if len(slept) != 1 || slept[0] <= 50*time.Minute || slept[0] > time.Hour {
+		t.Errorf("spacing sleep = %v, want one wait near an hour", slept)
+	}
+}
+
+func TestSummarizeSharesCooldownAcrossWorkers(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("Retry-After", "4")
+			http.Error(w, "slow down", http.StatusTooManyRequests)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"Recovered."}}]}`)
+	}))
+	defer srv.Close()
+
+	s := newSummarizer("test-key", &logger{buf: &bytes.Buffer{}})
+	s.endpoint = srv.URL
+	s.retryBase = time.Millisecond
+	s.startGap = 0
+	var mu sync.Mutex
+	var slept []time.Duration
+	firstSleep := make(chan struct{})
+	var signalOnce sync.Once
+	s.sleep = func(_ context.Context, d time.Duration) error {
+		mu.Lock()
+		slept = append(slept, d)
+		mu.Unlock()
+		if d == 4*time.Second {
+			signalOnce.Do(func() { close(firstSleep) })
+		}
+		return nil
+	}
+
+	first := make(chan string, 1)
+	go func() {
+		first <- s.summarize(context.Background(), "Title", "Body text.")
+	}()
+	select {
+	case <-firstSleep:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first worker never hit the Retry-After sleep")
+	}
+
+	second := make(chan string, 1)
+	go func() {
+		second <- s.summarize(context.Background(), "Title", "Body text.")
+	}()
+	for _, ch := range []chan string{first, second} {
+		select {
+		case got := <-ch:
+			if got != "Recovered." {
+				t.Errorf("summary = %q, want recovered", got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("worker did not finish")
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(slept) != 2 {
+		t.Fatalf("sleeps = %v, want first Retry-After plus shared cooldown for second worker", slept)
+	}
+	if slept[0] != 4*time.Second {
+		t.Errorf("first sleep = %v, want 4s", slept[0])
+	}
+	if slept[1] <= 3*time.Second || slept[1] > 4*time.Second {
+		t.Errorf("second worker cooldown sleep = %v, want just under 4s", slept[1])
 	}
 }
 

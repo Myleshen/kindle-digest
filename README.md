@@ -10,7 +10,7 @@ A single-binary Go CLI that turns a [Miniflux](https://miniflux.app) newsreader'
 - Builds EPUB3 volumes with a generated cover, e-ink-friendly CSS and one section per article.
 - Groups the daily digest by feed: sections are alphabetical by feed title (case-insensitive), articles are newest first, and each feed opens on a separator page with its title, article count, publication dates and a tappable link to each of that source's articles in reading order.
 - Adds a hand-built Contents page per part linking to those feed sections, plus an A–Z Index of every article in the part (`#` for titles starting with a digit, symbol or non-ASCII letter). Collection exports get the Index only.
-- Optionally adds a two-sentence AI summary under each Index entry (via OpenCode Go); disabled unless `summary_api_key` is set.
+- Optionally adds a two-sentence AI summary under each Index entry and filters duplicate stories from daily/windowed digests using OpenCode Go's Jev decision model; disabled unless `summary_api_key` is set.
 - Greedy-packs articles into parts, backing off to the last feed boundary instead of splitting a feed when the shortened part stays at least half full, then merges adjacent parts whose real built sizes fit the cap.
 - Emails each part to your `@kindle.com` address, one message per part, or runs generate-only when mail settings are absent.
 - Optionally folds newsletter emails into the same digest, read read-only over IMAP: one entry per email, grouped under the source's name, with images stripped.
@@ -295,7 +295,7 @@ services:
 | `log_file` | File to append log lines to; stdout/stderr always get them too | Optional; empty disables file logging |
 | `max_part_bytes` | Target size of each EPUB part | Default `4500000`; must be 100000–50000000 (Amazon's per-attachment limit) |
 | `web_token` | Shared secret for the web UI login | Required only with `-serve`; the server refuses to start if empty |
-| `summary_api_key` | OpenCode Go API key (`oc_sk_...`) for two-sentence summaries under each Index entry | Optional; empty disables summaries |
+| `summary_api_key` | OpenCode Go API key (`oc_sk_...`) for two-sentence summaries under each Index entry and Jev-based duplicate-story filtering in daily/windowed digests | Optional; empty disables summaries and dedupe |
 | `ntfy_url` | Base URL of your ntfy server, e.g. `https://ntfy.example.org` | Optional; required together with `ntfy_topic` and `ntfy_token` |
 | `ntfy_topic` | ntfy topic to publish on | Optional; required together with `ntfy_url` and `ntfy_token` |
 | `ntfy_token` | ntfy access token with publish permission on the topic | Optional; required together with `ntfy_url` and `ntfy_topic` |
@@ -355,7 +355,7 @@ The generated CSS is tuned for e-ink readers and for the Kindle's own accessibil
 8. **Retag** — after a successful send, moves the delivered Linkwarden links to `linkwarden_completed_tag` and the skipped ones to `linkwarden_skipped_tag`, then exits non-zero if anything failed.
 9. **Record** — writes the run manifest under `output_dir/runs` with each part's file, Miniflux entry ids, feed titles, email count and delivered Linkwarden link ids.
 
-Every digest run also logs a `timings:` line — `fetch=… linkwarden=… prepare=… build=… total=…` — so a slow source, image set or pack step is visible without timing the whole run.
+Every digest run also logs a `timings:` line — `fetch=… linkwarden=… dedupe=… prepare=… build=… total=…` — and, when summaries are enabled, a `summaries: ok=… skipped=… failed=… duration=…` line, so a slow source, image set, dedupe call or summary batch is visible without timing the whole run.
 
 ## License
 
